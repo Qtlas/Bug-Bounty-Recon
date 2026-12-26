@@ -7,6 +7,7 @@ package urldiscovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,11 +67,16 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 				return m.runToolLines(ctx, "gau", []string{"--threads", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}, stdin)
 			}},
 			source{"katana", "urls_katana.txt", func() []string {
+				// katana crawle activement (depth 5, headless) les N hôtes vivants :
+				// sur un gros périmètre il tapait le timeout global de 30 min. Timeout
+				// dédié pour ne pas monopoliser M7 ; le partiel streamé est conservé.
+				kctx, cancel := context.WithTimeout(ctx, defaultKatanaTimeout)
+				defer cancel()
 				katanaArgs := []string{
 					"-u", aliveSubsPath, "-jc", "-kf", "all", "-d", "5", "-headless", "-fx", "-aff", "-fs", "rdn", "-f", "url", "-silent",
 				}
 				katanaArgs = append(katanaArgs, ratelimit.ToolRateArgs("katana", m.cfg.RPSFor(Name))...)
-				return m.runToolLines(ctx, "katana", katanaArgs, "")
+				return m.runToolLines(kctx, "katana", katanaArgs, "")
 			}},
 		)
 	}
@@ -148,7 +154,17 @@ func (m *Module) runToolLines(ctx context.Context, bin string, args []string, st
 		result, err = m.run.Run(ctx, bin, args, nil)
 	}
 	if err != nil {
-		warn("%s failed (continuing): %v", bin, err)
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			warn("%s a atteint son timeout dédié (continuing), résultats partiels gardés", bin)
+		case errors.Is(ctx.Err(), context.Canceled):
+			// arrêt volontaire : on garde le partiel déjà streamé, sans bruit
+		default:
+			warn("%s failed (continuing): %v", bin, err)
+		}
+		if result != nil { // le runner renvoie le stdout partiel même au timeout
+			return splitNonEmpty(result.Stdout)
+		}
 		return nil
 	}
 	return splitNonEmpty(result.Stdout)
@@ -157,6 +173,11 @@ func (m *Module) runToolLines(ctx context.Context, bin string, args []string, st
 // defaultWaymoreTimeout borne waymore indépendamment du budget global (30 min) :
 // commoncrawl/otx peuvent traîner et bloquer tout M7.
 const defaultWaymoreTimeout = 8 * time.Minute
+
+// defaultKatanaTimeout borne le crawl actif katana (depth 5, headless) : sur un
+// gros périmètre d'hôtes vivants il tapait le timeout global de 30 min et
+// monopolisait M7. Le stdout partiel déjà streamé est conservé au timeout.
+const defaultKatanaTimeout = 8 * time.Minute
 
 // runWaymore interroge les archives (wayback/commoncrawl/otx/urlscan) pour le
 // domaine APEX et écrit via -oU (RECON.md), pas sur stdout. waymore inclut les
@@ -173,7 +194,14 @@ func (m *Module) runWaymore(ctx context.Context, domain, outputDir string) []str
 	defer cancel()
 	args := []string{"-i", domain, "-mode", "U", "-l", "1000", "-from", "2021", "-oU", outPath}
 	if _, err := m.run.Run(wctx, "waymore", args, nil); err != nil {
-		warn("waymore failed or timed out (continuing): %v", err)
+		switch {
+		case errors.Is(wctx.Err(), context.DeadlineExceeded):
+			warn("waymore a atteint son timeout dédié de %s (continuing) — archives lentes", defaultWaymoreTimeout)
+		case errors.Is(wctx.Err(), context.Canceled):
+			// arrêt volontaire : pas de bruit
+		default:
+			warn("waymore failed (continuing): %v", err)
+		}
 	}
 	return readLines(outPath)
 }

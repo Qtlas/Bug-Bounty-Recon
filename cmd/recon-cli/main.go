@@ -20,6 +20,7 @@ import (
 
 	"reconmcp/internal/config"
 	"reconmcp/internal/modules"
+	"reconmcp/internal/notify"
 	"reconmcp/internal/pipeline"
 	"reconmcp/internal/runner"
 	"reconmcp/internal/state"
@@ -209,9 +210,50 @@ func cmdScan(args []string) {
 	fmt.Println("Type `status` or `quit` + Enter at any time (Ctrl+C, or `recon-cli quit`/`status` from another shell, also work).")
 	fmt.Println()
 
+	// Notifications sortantes (Discord) : best-effort, ne doivent jamais faire
+	// échouer le scan. Câblées ici dans cmdScan, donc valables aussi bien pour
+	// un `recon-cli scan` au terminal que pour un scan async lancé via le MCP
+	// (qui délègue précisément à `recon-cli scan`).
+	notifier := notify.New(cfg.Notifications.DiscordWebhookURL(), cfg.Notifications.Discord.Events)
+	if notifier.Enabled() {
+		if err := notifier.Send(context.Background(), notify.EventScanStarted,
+			"🔍 Scan démarré — "+cfg.Scope.Domain,
+			fmt.Sprintf("Modules : %s", strings.Join(selected, ", "))); err != nil {
+			warn("notification scan_started failed (continuing): %v", err)
+		}
+	}
+
+	// Notif de fin de chaque module : 1 ligne concise (id + nom + résumé du
+	// module). Appelée depuis les goroutines du pipeline → best-effort et sans
+	// état partagé muté (notifier.Send est safe en concurrence).
+	ids := moduleIDByName()
+	onModuleDone := func(name string, out modules.Output, runErr error, skipped bool) {
+		if !notifier.Enabled() {
+			return
+		}
+		label := name
+		if id := ids[name]; id != "" {
+			label = id + " " + name
+		}
+		emoji, verb, body := "✅", "terminé", out.Summary
+		switch {
+		case skipped:
+			emoji, verb, body = "⏭️", "sans entrée", "rien à traiter (entrée vide)"
+		case runErr != nil:
+			emoji, verb, body = "⚠️", "en échec", runErr.Error()
+		}
+		if body == "" {
+			body = "(pas de résumé)"
+		}
+		if err := notifier.Send(context.Background(), notify.EventModuleDone,
+			fmt.Sprintf("%s %s %s", emoji, label, verb), truncate(body, 300)); err != nil {
+			warn("notification module_done (%s) failed (continuing): %v", name, err)
+		}
+	}
+
 	done := make(chan struct{})
 	go func() {
-		pipeline.Run(ctx, cfg, in, selected, st)
+		pipeline.Run(ctx, cfg, in, selected, st, onModuleDone)
 		close(done)
 	}()
 	go readInteractiveCommands(cfg, outputDir, stop, done)
@@ -221,6 +263,7 @@ func cmdScan(args []string) {
 
 	if ctx.Err() != nil {
 		fmt.Println("\nScan interrupted. Re-run `recon-cli scan` to resume remaining modules, or `recon-cli status` to see what's left.")
+		notifyScanEnd(notifier, cfg, st, true)
 		return
 	}
 	// Sérialise recon.json/functionality_map.json/findings.md depuis l'état
@@ -232,6 +275,66 @@ func cmdScan(args []string) {
 		fmt.Printf("Report written:\n  %s\n  %s\n  %s\n", art.Recon, art.FunctionalityMap, art.Findings)
 	}
 	fmt.Println("\nScan finished. See `recon-cli status`.")
+	notifyScanEnd(notifier, cfg, st, false)
+}
+
+// notifyScanEnd envoie la notification de fin de scan (terminé ou interrompu),
+// best-effort, avec un résumé des actifs trouvés. Le contexte est détaché du
+// scan (Background) pour que la notif parte même quand le scan a été annulé.
+func notifyScanEnd(n *notify.Notifier, cfg *config.Config, st *state.State, interrupted bool) {
+	if !n.Enabled() {
+		return
+	}
+	event, title := notify.EventScanDone, "✅ Scan terminé — "+cfg.Scope.Domain
+	if interrupted {
+		event, title = notify.EventScanInterrupted, "⚠️ Scan interrompu — "+cfg.Scope.Domain
+	}
+	if err := n.Send(context.Background(), event, title, scanSummaryMessage(cfg, st)); err != nil {
+		warn("notification %s failed (continuing): %v", event, err)
+	}
+}
+
+// moduleIDByName projette la Roadmap en map nom technique -> ID ("passive"->"M1")
+// pour étiqueter les notifications par module comme l'utilisateur les désigne.
+func moduleIDByName() map[string]string {
+	m := make(map[string]string, len(state.Roadmap))
+	for _, e := range state.Roadmap {
+		m[e.Module] = e.ID
+	}
+	return m
+}
+
+// truncate borne une chaîne à n runes (sans couper un caractère multioctet),
+// pour garder les notifications concises.
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// scanSummaryMessage construit le corps (markdown Discord) du résumé de fin :
+// compteurs d'actifs + modules en échec. Pas de secret, juste des compteurs.
+func scanSummaryMessage(cfg *config.Config, st *state.State) string {
+	rep, _ := target.Build(cfg, st)
+	a := rep.Assets
+	var failed []string
+	for _, m := range rep.Modules {
+		if m.Status == string(state.StatusFailed) {
+			failed = append(failed, m.ID)
+		}
+	}
+	failedStr := "aucun"
+	if len(failed) > 0 {
+		failedStr = strings.Join(failed, ", ")
+	}
+	return fmt.Sprintf(
+		"**Sous-domaines :** %d  ·  **Hôtes vivants :** %d  ·  **URLs :** %d\n"+
+			"**Vhosts :** %d  ·  **IP d'origine (candidats) :** %d  ·  **Takeover (candidats) :** %d\n"+
+			"**Modules en échec :** %s",
+		a.Subdomains, a.AliveHosts, a.URLs, a.Vhosts, a.OriginIPCandidates, a.TakeoverCandidates, failedStr,
+	)
 }
 
 // cmdReport (re)génère recon.json/functionality_map.json/findings.md à partir

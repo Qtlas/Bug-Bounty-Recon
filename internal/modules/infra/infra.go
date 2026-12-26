@@ -307,7 +307,9 @@ func (m *Module) resolvePTR(ctx context.Context, cidrs []string) []string {
 
 	onLine := func(line string) { fmt.Fprintf(os.Stderr, "infra: dnsx-ptr: %s\n", line) }
 	args := []string{"-silent", "-resp-only", "-ptr", "-t", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}
-	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.RPSFor(Name))...)
+	// Reverse DNS vers résolveurs (pas la cible) : débit DNS dédié, hors plafond
+	// HTTP et hors canari (voir config.DNSRPSFor).
+	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.DNSRPSFor(Name))...)
 	result, err := m.run.RunWithInput(ctx, "dnsx", args, strings.Join(targets, "\n"), onLine)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {

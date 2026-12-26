@@ -141,7 +141,14 @@ func RunOne(ctx context.Context, cfg *config.Config, name string, in modules.Inp
 // "interrupted" dans st sans être lancés. Chaque transition d'état est
 // sauvegardée immédiatement pour qu'un `recon-cli status` lancé depuis un
 // autre terminal voie l'avancement en direct.
-func Run(ctx context.Context, cfg *config.Config, in modules.Input, selected []string, st *state.State) {
+// ModuleDoneFunc est invoqué à la fin de chaque module, après enregistrement de
+// l'état (done/failed/skipped). Sert aux notifications et à l'affichage. Il est
+// appelé depuis les goroutines du pipeline : l'implémentation DOIT être
+// safe pour un appel concurrent (plusieurs modules peuvent finir en même temps).
+// skipped == true : no-op (ErrNoInput), pas une panne.
+type ModuleDoneFunc func(name string, out modules.Output, runErr error, skipped bool)
+
+func Run(ctx context.Context, cfg *config.Config, in modules.Input, selected []string, st *state.State, onDone ModuleDoneFunc) {
 	mods := make(map[string]modules.Module, len(selected))
 	for _, name := range selected {
 		factory, ok := Registry[name]
@@ -216,6 +223,9 @@ func Run(ctx context.Context, cfg *config.Config, in modules.Input, selected []s
 				fmt.Fprintf(os.Stderr, "pipeline: %s failed: %v\n", name, runErr)
 			} else if skipped {
 				fmt.Fprintf(os.Stderr, "pipeline: %s skipped: %v\n", name, runErr)
+			}
+			if onDone != nil {
+				onDone(name, out, runErr, skipped)
 			}
 			return nil
 		})

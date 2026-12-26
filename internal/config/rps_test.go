@@ -39,6 +39,26 @@ func TestRPSFor_ZeroIsUnlimited(t *testing.T) {
 	}
 }
 
+func TestDNSRPSFor_IndependentOfHTTPCapAndCanary(t *testing.T) {
+	c := newCfg(10, nil) // politesse HTTP agressive (-r 10)
+	c.RateLimits.DNSRPS = 0
+	// Le plafond HTTP ne doit pas s'appliquer au DNS : 0 = illimité.
+	if got := c.DNSRPSFor("activebrute"); got != 0 {
+		t.Errorf("DNSRPSFor avec dns_rps=0 = %d, want 0 (illimité, puredns s'auto-limite)", got)
+	}
+	// Une réduction du canari (HTTP) ne doit pas toucher le débit DNS.
+	c.ReduceRPS(0.5)
+	if got := c.DNSRPSFor("activebrute"); got != 0 {
+		t.Errorf("DNSRPSFor reste 0 après ReduceRPS (canari HTTP), got %d", got)
+	}
+	// Un plafond DNS explicite est renvoyé tel quel, sans facteur canari.
+	c.RateLimits.DNSRPS = 2000
+	c.ReduceRPS(0.5)
+	if got := c.DNSRPSFor("activebrute"); got != 2000 {
+		t.Errorf("DNSRPSFor = %d, want 2000 (non affecté par le canari)", got)
+	}
+}
+
 func TestReduceRPS_AppliesFactor(t *testing.T) {
 	c := newCfg(100, nil)
 	c.ReduceRPS(0.5)

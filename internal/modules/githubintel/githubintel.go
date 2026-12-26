@@ -164,14 +164,12 @@ func (m *Module) discoverGitlab(ctx context.Context, domain, outPath string) {
 		if resp.StatusCode == 0 || resp.StatusCode >= 500 {
 			continue
 		}
+		// On enregistre l'instance git exposée sans authentification : c'est le
+		// signal utile en soi. On NE lance PAS gitleaks dessus : `gitleaks detect
+		// --source` attend un chemin local / dépôt cloné, pas une URL live — il
+		// faisait un `stat` sur l'URL et échouait systématiquement (bruit pur).
+		// Scanner un dépôt distant suppose de le cloner d'abord (hors périmètre M10).
 		lines = append(lines, fmt.Sprintf("%s [%d]", url, resp.StatusCode))
-
-		result, err := m.run.Run(ctx, "gitleaks", []string{"detect", "--source", url, "-v"}, nil)
-		if err != nil {
-			warn("gitleaks on %s failed (continuing): %v", url, err)
-			continue
-		}
-		lines = append(lines, splitNonEmpty(result.Stdout)...)
 	}
 	if err := writeLines(outPath, lines); err != nil {
 		warn("writing gitlab_discovery.txt (continuing): %v", err)
