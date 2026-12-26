@@ -24,6 +24,7 @@ type Config struct {
 	Modules           ModulesToggle     `yaml:"modules"`
 	ToolPaths         map[string]string `yaml:"tool_paths"`
 	OutputDir         string            `yaml:"output_dir"`
+	Notifications     Notifications     `yaml:"notifications"`
 
 	// rpsFactorMilli est le facteur de débit courant en pour-mille (1000 =
 	// 100 %), partagé entre toutes les goroutines du scan. Le canari (voir
@@ -36,6 +37,35 @@ type Config struct {
 type Scope struct {
 	Domain  string `yaml:"domain"`
 	OrgName string `yaml:"org_name"`
+}
+
+// Notifications configure les notifications sortantes (scan démarré / terminé /
+// interrompu). Un canal par type ; seul Discord (webhook) est câblé pour
+// l'instant. Voir internal/notify.
+type Notifications struct {
+	Discord DiscordNotify `yaml:"discord"`
+}
+
+// DiscordNotify : notifications via un webhook de salon Discord. PRIVILÉGIER
+// WebhookEnv (nom d'une variable d'environnement contenant l'URL) pour ne pas
+// versionner le secret. Webhook (URL en clair) reste accepté par commodité mais
+// n'a pas sa place dans un fichier suivi par git.
+type DiscordNotify struct {
+	WebhookEnv string   `yaml:"webhook_env"` // nom de la var d'env contenant l'URL du webhook (recommandé)
+	Webhook    string   `yaml:"webhook"`     // URL directe (déconseillé : secret) ; fallback si WebhookEnv vide/absent de l'env
+	Events     []string `yaml:"events"`      // sous-ensemble d'événements à notifier ; vide = tous
+}
+
+// DiscordWebhookURL résout l'URL effective : d'abord la variable d'env nommée
+// par WebhookEnv, sinon l'URL en clair. Renvoie "" si rien n'est configuré
+// (notifications désactivées).
+func (n Notifications) DiscordWebhookURL() string {
+	if env := n.Discord.WebhookEnv; env != "" {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	return n.Discord.Webhook
 }
 
 type Wordlists struct {

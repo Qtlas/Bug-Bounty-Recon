@@ -1,63 +1,71 @@
-# Example configuration. Copy to recon.config.yaml and edit for your target.
-#   cp recon.config.example.yaml recon.config.yaml
-#
-# Relative paths are resolved against the directory of THIS file, so the
-# binary can be launched from any working directory.
+# Template de configuration recon-mcp. Copier vers recon.config.yaml (ignoré
+# par git) ou <programme>.config.yaml, puis renseigner scope + chemins.
+# Les chemins relatifs sont résolus par rapport au DOSSIER de ce fichier
+# (pas le CWD) ; ~ et $VAR sont expansés → config portable entre machines.
 
 scope:
   domain: example.com
-  org_name: "Example Organization"   # optional, enables org-wide lookups
+  org_name: "Example Org"
 
 wordlists:
-  dns: wordlists/dns.txt              # subdomain bruteforce list
-  web: wordlists/directories.txt      # directory bruteforce list
-  github_dorks: wordlists/dorks.txt   # GitHub dork patterns
-  permutations: ""                    # optional; empty = built-in prefix list
+  dns: ~/wordlists/bitquark-subdomains-top100000.txt
+  web: ~/wordlists/DirBuster-2007_directory-list-lowercase-2.3-medium.txt
+  github_dorks: ~/wordlists/medium_dorks.txt
+  permutations: ""  # M2/gotator, optionnel, vide = fallback sur -prefixes (liste intégrée à gotator)
 
-resolvers: wordlists/resolvers.txt    # trusted DNS resolvers, one per line
+resolvers: ~/wordlists/resolvers.txt
 
-scan_profile: normal                  # stealth | normal | aggressive
+scan_profile: normal   # stealth | normal | aggressive
 
 rate_limits:
   default_threads: 50
-  default_rps: 0
-  default_timeout_minutes: 30         # budget per external command
-  per_module: {}                      # e.g. infra: { ptr_timeout_minutes: 4 }
+  default_rps: 0                 # plafond global de requêtes/s transmis à chaque outil (0 = illimité). Override: flag CLI -r/--rps, ou per_module.<m>.rps
+  per_module: {}                 # ex. dirbrute: { rps: 10 } pour brider M9 sans ralentir le reste
 
 blocking_detection:
   max_consecutive_403: 15
-  max_consecutive_429: 5              # also the apex-canary and httpx (M5) aggregate threshold
-  on_trigger: pause_and_reduce        # pause_and_reduce | abort | alert_only
+  max_consecutive_429: 5         # sert aussi de seuil au canari (429 consécutifs sur l'apex) et à la détection agrégée d'httpx (M5)
+  on_trigger: pause_and_reduce   # pause_and_reduce | abort | alert_only
   pause_seconds: 60
-  reduce_factor: 0.5                  # a trigger multiplies the shared rate by this (later modules), floor 1 rps
-  # Canary: a goroutine runs for the whole `scan`, probing the apex (scope.domain);
-  # on repeated 429s it lowers the rate of not-yet-started modules, then aborts.
-  canary_enabled: true                # also toggleable with the CLI flag --no-canary
-  canary_interval_seconds: 30         # delay between two apex probes
-  canary_max_reductions: 3            # still blocked after N reductions -> abort
+  reduce_factor: 0.5             # un déclenchement multiplie le débit partagé par ce facteur (modules démarrés ensuite), plancher 1 rps
+  # Canari : goroutine lancée tout au long d'un `scan`, sonde l'apex (scope.domain)
+  # et, sur 429 répétés, réduit le débit (modules pas encore démarrés) puis abandonne.
+  canary_enabled: true           # désactivable aussi via le flag CLI --no-canary
+  canary_interval_seconds: 30    # délai entre deux sondes de l'apex
+  canary_max_reductions: 3       # après N réductions encore bloqué → abort (comme quit/Ctrl+C)
 
 api_keys:
-  github_token: ""                    # GitHub source intel
-  shodan_api_key: ""                  # favicon-hash origin lookups
-  pdcp_api_key: ""                    # ProjectDiscovery Cloud (free), used by asnmap
+  github_token: ""
+  shodan_api_key: ""
+  pdcp_api_key: ""  # M3/asnmap, gratuite sur cloud.projectdiscovery.io (ou `asnmap -auth` une fois, sans passer par ce champ)
 
 modules:
-  deep_passive: false                 # M1: add amass on top of subfinder/findomain
-  full_ports: false                   # M11: full 65535-port scan instead of top ports
-  fast_dirbrute: false                # M9: feroxbuster per host instead of dirsearch
-  extra_url_sources: false            # M7: add waybackurls+gau+katana to waymore (more coverage, more noise/429)
-  # Opt-in modules: excluded from the default `scan` (noisy/fragile/429-prone),
-  # enable them here. `run <module>` always launches them on demand.
-  vhost: false                        # M6:  ffuf Host-header fuzzing per IP
-  dirbrute: false                     # M9:  directory bruteforce
-  osintdork: false                    # MB:  dorking via DuckDuckGo HTML
-  paramdiscover: false                # M15: arjun hidden-parameter discovery
+  deep_passive: false       # M1 : amass en plus de subfinder/findomain
+  full_ports: false         # M11 : scan des 65535 ports au lieu du top 1000
+  fast_dirbrute: false      # M9 : feroxbuster par host au lieu de dirsearch (alternative vitesse)
+  extra_url_sources: false  # M7 : ajoute waybackurls+gau+katana à waymore (plus de couverture, plus de bruit/429)
+  # Modules opt-in : exclus du `scan` par défaut (bruyants/fragiles/429),
+  # activables ici. `run <module>` les lance toujours à la demande.
+  vhost: false              # M6  : ffuf Host-header par IP
+  dirbrute: false           # M9  : bruteforce de répertoires
+  osintdork: false          # MB  : dorking via HTML DuckDuckGo
+  paramdiscover: false      # M15 : arjun, découverte de paramètres cachés
 
 tool_paths:
-  # Absolute paths (or ~/… / $VAR). Empty = that step is skipped.
-  favup: ""                           # favicon-hash lookup helper script
-  hosthunter: ""                      # virtual-host discovery helper script
-  lazyegg: ""                         # JS analysis helper script
-  webanalyze_apps: ~/.config/webanalyze/technologies.json  # from `webanalyze -update`
+  # Chemins absolus (ou ~/… / $VAR, résolus par recon-cli). Vide = étape sautée.
+  favup: ""                 # M4 : fav-up/favUp.py
+  hosthunter: ""            # M6 : HostHunter/hosthunter.py
+  lazyegg: ""               # M8 : lazyegg.py
+  webanalyze_apps: ~/.config/webanalyze/technologies.json   # M5 : base Wappalyzer (webanalyze -update)
 
-output_dir: targets/example.com/
+# Notifications sortantes (optionnel). Envoyées au démarrage, à la fin et en cas
+# d'interruption d'un `scan` (donc aussi pour un scan async lancé via le MCP).
+# Best-effort : un échec d'envoi n'interrompt jamais le scan.
+notifications:
+  discord:
+    # Mettre le NOM de la variable d'environnement contenant l'URL du webhook,
+    # jamais l'URL elle-même (secret). Ex. : export RECON_DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
+    webhook_env: ""         # ex. RECON_DISCORD_WEBHOOK ; vide = notifications désactivées
+    events: []              # vide = tous ; sinon sous-ensemble de [scan_started, scan_done, scan_interrupted]
+
+output_dir: ../../targets/example.com/

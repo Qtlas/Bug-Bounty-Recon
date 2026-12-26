@@ -13,7 +13,12 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -60,6 +65,7 @@ type ScanParams struct {
 	Modules  []string `json:"modules,omitempty" jsonschema:"sous-ensemble de modules à lancer (défaut: tous les modules câblés)"`
 	RPS      *int     `json:"rps,omitempty" jsonschema:"plafond global de requêtes/seconde transmis à chaque outil (override de default_rps; 0 = illimité)"`
 	NoCanary bool     `json:"no_canary,omitempty" jsonschema:"désactive le canari 429 qui sonde l'apex pendant le scan"`
+	Async    bool     `json:"async,omitempty" jsonschema:"lance le scan en tâche de fond (process détaché) et rend la main tout de suite au lieu de bloquer; recommandé pour un scan complet. Suivre avec recon_status, arrêter avec recon_quit"`
 }
 
 // ModuleStatus est l'état d'un module dans un rapport/statut.
@@ -102,6 +108,21 @@ type ScanResult struct {
 	Interrupted bool           `json:"interrupted"`
 	Modules     []ModuleStatus `json:"modules"`
 	Report      ReportResult   `json:"report"`
+
+	// Champs du mode async (scan détaché) : le scan tourne en tâche de fond,
+	// l'appel rend la main tout de suite. Modules/Report restent vides (à lire
+	// ensuite via recon_status/recon_report).
+	Async   bool   `json:"async,omitempty"`
+	Started bool   `json:"started,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	LogFile string `json:"log_file,omitempty"`
+}
+
+// QuitResult est le retour de recon_quit.
+type QuitResult struct {
+	Target  string `json:"target"`
+	Stopped bool   `json:"stopped"`
+	Message string `json:"message"`
 }
 
 // NewServer construit le serveur recon-mcp : un tool `recon_<module>` par
@@ -119,8 +140,12 @@ func NewServer(version string) *sdk.Server {
 
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "recon_scan",
-		Description: "Lance le pipeline de recon complet (ou le sous-ensemble `modules`) en respectant les dépendances, puis écrit le rapport. Appel bloquant jusqu'à la fin du scan.",
+		Description: "Lance le pipeline de recon complet (ou le sous-ensemble `modules`) en respectant les dépendances, puis écrit le rapport. Bloquant par défaut ; passer `async: true` pour lancer en tâche de fond et rendre la main tout de suite (recommandé pour un scan complet, qui peut durer >30 min).",
 	}, scanHandler)
+	sdk.AddTool(s, &sdk.Tool{
+		Name:        "recon_quit",
+		Description: "Arrête proprement le scan en cours pour la target de la config (SIGTERM au process du scan : annulation du contexte, commandes externes tuées, modules restants marqués interrupted). Ne fait rien si aucun scan ne tourne.",
+	}, quitHandler)
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "recon_status",
 		Description: "État de la recon pour la target de la config : scan en cours ou non, statut de chaque module, compteurs d'actifs. Ne lance rien.",
@@ -202,6 +227,28 @@ func scanHandler(ctx context.Context, _ *sdk.CallToolRequest, p ScanParams) (*sd
 		selected = pipeline.DefaultScanModules(cfg)
 	}
 
+	// Mode async : on délègue à un process `recon-cli scan` détaché (il acquiert
+	// lui-même le verrou, écrit son PID dans scan.lock, gère SIGTERM/canari et
+	// les notifications). L'appel MCP rend la main tout de suite ; le suivi se
+	// fait via recon_status et l'arrêt via recon_quit — exactement comme pour un
+	// scan lancé au terminal. Survit à un redémarrage du serveur MCP.
+	if p.Async {
+		if info, running := pipeline.Status(outputDir); running {
+			return nil, ScanResult{}, fmt.Errorf("a scan is already running for this target (pid %d) — stop it with recon_quit first", info.PID)
+		}
+		pid, logFile, err := spawnDetachedScan(p, outputDir, selected)
+		if err != nil {
+			return nil, ScanResult{}, err
+		}
+		return nil, ScanResult{
+			Target:  cfg.Scope.Domain,
+			Async:   true,
+			Started: true,
+			PID:     pid,
+			LogFile: logFile,
+		}, nil
+	}
+
 	release, err := pipeline.AcquireLock(outputDir, selected)
 	if err != nil {
 		return nil, ScanResult{}, err
@@ -246,6 +293,82 @@ func applyRPS(cfg *config.Config, rps *int) {
 	if rps != nil && *rps >= 0 {
 		cfg.SetDefaultRPS(*rps)
 	}
+}
+
+// reconCLIPath localise le binaire recon-cli : d'abord à côté du recon-mcp en
+// cours d'exécution (installés ensemble par install.sh / go install), sinon sur
+// le PATH. Le scan async est délégué à ce binaire (voir spawnDetachedScan).
+func reconCLIPath() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "recon-cli")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand, nil
+		}
+	}
+	if p, err := exec.LookPath("recon-cli"); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("recon-cli introuvable (attendu à côté de recon-mcp ou sur le PATH) — async nécessite le binaire recon-cli")
+}
+
+// spawnDetachedScan démarre `recon-cli scan` dans sa propre session (Setsid) de
+// sorte qu'il survive à l'arrêt du serveur MCP, sa sortie redirigée vers
+// <output_dir>/scan.log. Renvoie le PID et le chemin du log. Ne bloque pas.
+func spawnDetachedScan(p ScanParams, outputDir string, selected []string) (int, string, error) {
+	cli, err := reconCLIPath()
+	if err != nil {
+		return 0, "", err
+	}
+	cfgPath := p.Config
+	if cfgPath == "" {
+		cfgPath = "recon.config.yaml"
+	}
+	args := []string{"scan", "--config", cfgPath, "--modules", strings.Join(selected, ",")}
+	if p.Domain != "" {
+		args = append(args, "--domain", p.Domain)
+	}
+	if p.RPS != nil && *p.RPS >= 0 {
+		args = append(args, "-r", strconv.Itoa(*p.RPS))
+	}
+	if p.NoCanary {
+		args = append(args, "--no-canary")
+	}
+
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return 0, "", err
+	}
+	logFile := filepath.Join(outputDir, "scan.log")
+	lf, err := os.Create(logFile)
+	if err != nil {
+		return 0, "", err
+	}
+
+	cmd := exec.Command(cli, args...)
+	cmd.Stdout = lf
+	cmd.Stderr = lf
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // détache de la session du serveur MCP
+	if err := cmd.Start(); err != nil {
+		lf.Close()
+		return 0, "", err
+	}
+	pid := cmd.Process.Pid
+	lf.Close() // l'enfant a sa propre copie du descripteur
+	// Reap non bloquant : évite un zombie si le serveur MCP survit à l'enfant.
+	go func() { _ = cmd.Wait() }()
+	return pid, logFile, nil
+}
+
+func quitHandler(_ context.Context, _ *sdk.CallToolRequest, p ConfigParams) (*sdk.CallToolResult, QuitResult, error) {
+	cfg, outputDir, err := loadConfig(p.Config, p.Domain)
+	if err != nil {
+		return nil, QuitResult{}, err
+	}
+	if err := pipeline.Quit(outputDir); err != nil {
+		// Pas de scan en cours = résultat valide (pas une erreur de protocole).
+		return nil, QuitResult{Target: cfg.Scope.Domain, Stopped: false, Message: err.Error()}, nil
+	}
+	return nil, QuitResult{Target: cfg.Scope.Domain, Stopped: true, Message: "stop signal sent, the scan will finish its current step and exit"}, nil
 }
 
 func statusHandler(_ context.Context, _ *sdk.CallToolRequest, p ConfigParams) (*sdk.CallToolResult, StatusResult, error) {
