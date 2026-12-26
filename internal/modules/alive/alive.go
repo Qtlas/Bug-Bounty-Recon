@@ -223,7 +223,14 @@ func (m *Module) probeHTTPX(ctx context.Context, hosts []string) ([]string, []st
 // probeHTTPX) ; un abort global relève du canari.
 func (m *Module) reactToBlocking(count403, count429 int) {
 	bd := m.cfg.BlockingDetection
-	action, reason := ratelimit.AggregateAction(count403, count429, bd.MaxConsecutive403, bd.MaxConsecutive429, bd.OnTrigger)
+	// Les 403 d'httpx viennent d'hôtes DISTINCTS sondés une fois chacun : des
+	// endpoints interdits/confidentiels par design (admin, staging, panels), PAS
+	// un rate-limit. On les signale pour info sans jamais réduire le débit —
+	// sinon faux positif qui bride tout l'aval. Seul le 429 déclenche.
+	if count403 > 0 {
+		warn("%d host(s) returned HTTP 403 — likely access-controlled/forbidden endpoints, not rate-limiting (no throttle)", count403)
+	}
+	action, reason := ratelimit.AggregateAction(count429, bd.MaxConsecutive429, bd.OnTrigger)
 	switch action {
 	case ratelimit.ActionAlertOnly:
 		warn("blocking likely: %s (alert only, not reducing rate)", reason)
@@ -346,7 +353,9 @@ func (m *Module) runGowitness(ctx context.Context, aliveSubsPath, screenshotsDir
 		warn("creating screenshots dir (continuing): %v", err)
 		return
 	}
-	args := []string{"file", "-f", aliveSubsPath, "-P", screenshotsDir, "--no-http"}
+	// gowitness v3 : sous-commande `scan file`, screenshots via --screenshot-path
+	// (l'ancienne CLI v2 `gowitness file -f ... -P ...` n'existe plus et échoue).
+	args := []string{"scan", "file", "-f", aliveSubsPath, "--screenshot-path", screenshotsDir, "--no-http"}
 	if _, err := m.run.Run(ctx, "gowitness", args, nil); err != nil {
 		warn("gowitness failed (continuing): %v", err)
 	}

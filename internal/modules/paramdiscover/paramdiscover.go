@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"reconmcp/internal/config"
 	"reconmcp/internal/modules"
@@ -28,6 +29,11 @@ const Name = "paramdiscover"
 // requêtes par cible, une liste non bornée ferait exploser le temps et le
 // risque de 429. Les endpoints sont déjà filtrés par catégorie (M7).
 const maxTargets = 500
+
+// defaultTimeout borne arjun indépendamment du budget global (30 min) : même
+// sur des cibles ciblées, arjun est très gourmand en requêtes et peut traîner ;
+// on ne veut pas qu'il bloque toute la fin du pipeline.
+const defaultTimeout = 10 * time.Minute
 
 type Module struct {
 	cfg *config.Config
@@ -44,14 +50,16 @@ func (m *Module) Name() string { return Name }
 func (m *Module) DependsOn() []string { return []string{"urldiscovery"} }
 
 // sourceFiles : endpoints à plus fort potentiel de paramètres cachés, par
-// ordre de priorité. Fallback alive_subs.txt si aucun n'existe (arjun sur les
-// racines vivantes trouve quand même des params).
+// ordre de priorité. Si aucun n'existe (M7 n'a rien catégorisé), le module skip
+// plutôt que de lancer arjun sur TOUS les hôtes vivants : probe trop lourd (une
+// rafale de requêtes par racine) pour peu de signal, et M15 vise les endpoints
+// à valeur, pas les racines.
 var sourceFiles = []string{"api_urls.txt", "admin_urls.txt", "auth_urls.txt", "upload_urls.txt"}
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
 	targets := m.collectTargets(in.OutputDir)
 	if len(targets) == 0 {
-		return modules.Output{}, modules.NoInput("paramdiscover: no api/admin/auth/upload URLs nor alive hosts to probe (run urldiscovery first)")
+		return modules.Output{}, modules.NoInput("paramdiscover: no api/admin/auth/upload URLs from urldiscovery (M7) to probe; not falling back to all alive hosts (arjun on every root is too request-heavy for too little signal)")
 	}
 	if len(targets) > maxTargets {
 		warn("%d candidate URLs, capping to %d (arjun is request-heavy)", len(targets), maxTargets)
@@ -67,8 +75,14 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	// -i : liste d'URLs. -oT : sortie texte. -t : threads. Pas de flag de débit
 	// ajouté (non confronté au --help d'arjun) ; module opt-in et borné.
 	args := []string{"-i", inPath, "-oT", outPath, "-t", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}
-	if _, err := m.run.Run(ctx, "arjun", args, nil); err != nil {
-		warn("arjun failed (continuing): %v", err)
+	actx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	if _, err := m.run.Run(actx, "arjun", args, nil); err != nil {
+		if actx.Err() == context.DeadlineExceeded {
+			warn("arjun exceeded its dedicated %s budget (partial results kept, continuing)", defaultTimeout)
+		} else {
+			warn("arjun failed (continuing): %v", err)
+		}
 	}
 
 	found := readLines(outPath)
@@ -79,8 +93,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// collectTargets fusionne les catégories d'URLs à fort potentiel ; si toutes
-// sont vides, retombe sur les hosts vivants (préfixés en https://).
+// collectTargets fusionne les catégories d'URLs à fort potentiel de M7. Pas de
+// fallback sur alive_subs : voir sourceFiles (skip si vide, plutôt que bruter
+// toutes les racines vivantes).
 func (m *Module) collectTargets(outputDir string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -97,14 +112,6 @@ func (m *Module) collectTargets(outputDir string) []string {
 	for _, name := range sourceFiles {
 		for _, u := range readLines(filepath.Join(outputDir, name)) {
 			add(u)
-		}
-	}
-	if len(out) == 0 {
-		for _, h := range readLines(filepath.Join(outputDir, "alive_subs.txt")) {
-			if !strings.HasPrefix(h, "http://") && !strings.HasPrefix(h, "https://") {
-				h = "https://" + h
-			}
-			add(h)
 		}
 	}
 	sort.Strings(out)

@@ -47,21 +47,20 @@ func TestDetector_OnTriggerMapping(t *testing.T) {
 
 func TestAggregateAction(t *testing.T) {
 	cases := []struct {
-		name                       string
-		c403, c429, max403, max429 int
-		onTrigger                  string
-		want                       Action
+		name         string
+		c429, max429 int
+		onTrigger    string
+		want         Action
 	}{
-		{"sous les seuils", 10, 3, 15, 5, "pause_and_reduce", ActionNone},
-		{"429 atteint le seuil", 0, 5, 15, 5, "pause_and_reduce", ActionPauseAndReduce},
-		{"403 atteint le seuil", 15, 0, 15, 5, "pause_and_reduce", ActionPauseAndReduce},
-		{"429 prioritaire sur 403", 20, 9, 15, 5, "abort", ActionAbort},
-		{"alert_only", 0, 9, 15, 5, "alert_only", ActionAlertOnly},
-		{"seuil 0 = désactivé", 100, 100, 0, 0, "pause_and_reduce", ActionNone},
+		{"sous le seuil 429", 3, 5, "pause_and_reduce", ActionNone},
+		{"429 atteint le seuil", 5, 5, "pause_and_reduce", ActionPauseAndReduce},
+		{"429 abort", 9, 5, "abort", ActionAbort},
+		{"alert_only", 9, 5, "alert_only", ActionAlertOnly},
+		{"seuil 0 = désactivé", 100, 0, "pause_and_reduce", ActionNone},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, reason := AggregateAction(c.c403, c.c429, c.max403, c.max429, c.onTrigger)
+			got, reason := AggregateAction(c.c429, c.max429, c.onTrigger)
 			if got != c.want {
 				t.Errorf("AggregateAction = %v, want %v", got, c.want)
 			}

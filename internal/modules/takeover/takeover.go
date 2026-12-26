@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -18,6 +19,13 @@ import (
 	"reconmcp/internal/ratelimit"
 	"reconmcp/internal/runner"
 )
+
+// ansiRe retire les séquences d'échappement ANSI (couleurs) que subzy et dnsx
+// émettent, pour garder des fichiers de sortie propres et des comparaisons de
+// texte fiables.
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func stripANSI(s string) string { return ansiRe.ReplaceAllString(s, "") }
 
 const Name = "takeover"
 
@@ -73,11 +81,23 @@ func (m *Module) runSubzy(ctx context.Context, allSubsPath, outPath string) int 
 		warn("subzy failed (continuing): %v", err)
 		return 0
 	}
-	lines := splitNonEmpty(result.Stdout)
-	if err := writeLines(outPath, lines); err != nil {
+	// subzy émet des lignes de STATUT sur stdout (ex. "[ * ] Fingerprints found;
+	// checking integrity with an upstream") qu'il ne faut PAS compter comme des
+	// takeovers : on ne garde que les lignes marquées VULNERABLE (hors "NOT
+	// VULNERABLE"), ANSI retiré. Sinon un run sans vrai takeover remonte quand
+	// même la ligne de statut comme "1 candidate" (faux positif).
+	var candidates []string
+	for _, l := range splitNonEmpty(result.Stdout) {
+		clean := strings.TrimSpace(stripANSI(l))
+		up := strings.ToUpper(clean)
+		if strings.Contains(up, "VULNERABLE") && !strings.Contains(up, "NOT VULNERABLE") {
+			candidates = append(candidates, clean)
+		}
+	}
+	if err := writeLines(outPath, candidates); err != nil {
 		warn("writing takeover_candidates.txt (continuing): %v", err)
 	}
-	return len(lines)
+	return len(candidates)
 }
 
 func (m *Module) runDnsxCname(ctx context.Context, allSubsPath, outPath string) int {
@@ -88,7 +108,12 @@ func (m *Module) runDnsxCname(ctx context.Context, allSubsPath, outPath string) 
 		warn("dnsx -cname failed (continuing): %v", err)
 		return 0
 	}
-	lines := splitNonEmpty(result.Stdout)
+	// dnsx colorise sa sortie (CNAME en couleur) : on retire l'ANSI pour un
+	// dns_records.txt propre et grep-able.
+	var lines []string
+	for _, l := range splitNonEmpty(result.Stdout) {
+		lines = append(lines, strings.TrimSpace(stripANSI(l)))
+	}
 	if err := writeLines(outPath, lines); err != nil {
 		warn("writing dns_records.txt (continuing): %v", err)
 	}

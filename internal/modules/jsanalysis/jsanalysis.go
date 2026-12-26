@@ -92,9 +92,26 @@ func (m *Module) runSubjs(ctx context.Context, urls []string, outPath string) {
 		warn("subjs failed (continuing): %v", err)
 		return
 	}
-	if err := writeLines(outPath, splitNonEmpty(result.Stdout)); err != nil {
+	// subjs émet une ligne par <script src> trouvé sur CHAQUE page d'entrée : les
+	// mêmes bundles partagés reviennent des milliers de fois (observé 205k lignes
+	// pour 206 fichiers uniques). On déduplique avant d'écrire js_files.txt.
+	if err := writeLines(outPath, dedup(splitNonEmpty(result.Stdout))); err != nil {
 		warn("writing js_files.txt (continuing): %v", err)
 	}
+}
+
+// dedup retire les doublons en préservant l'ordre de première apparition.
+func dedup(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
 }
 
 // runPerURL exécute `bin flags... <url>` pour chaque URL, borné par

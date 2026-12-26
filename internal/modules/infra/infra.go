@@ -98,27 +98,54 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	if err := writeLines(asnPath, sortedKeys(asns)); err != nil {
 		return modules.Output{}, fmt.Errorf("infra: writing asn.txt: %w", err)
 	}
-	cidrList := sortedKeys(cidrs)
-	if err := writeLines(cidrPath, cidrList); err != nil {
+	// On écarte les plages d'edges CDN partagés (Cloudflare…) : la cible derrière
+	// un CDN se résout vers ces IP et mapcidr expanserait un /13-/14 entier
+	// (centaines de milliers d'IP), qui empoisonneraient ips_asn.txt -> M11
+	// portscan / M12 tlsx / M6 vhost = scan de masse d'IP hors-scope, lent et
+	// sans valeur (le vrai service s'atteint par hostname via M5). cidr_ranges.txt
+	// ne garde donc que les plages attribuables à la cible.
+	ownCIDRs, cdnCIDRs := partitionCDN(sortedKeys(cidrs))
+	if err := writeLines(cidrPath, ownCIDRs); err != nil {
 		return modules.Output{}, fmt.Errorf("infra: writing cidr_ranges.txt: %w", err)
+	}
+	if len(cdnCIDRs) > 0 {
+		cdnPath := filepath.Join(in.OutputDir, "cidr_cdn_excluded.txt")
+		if err := writeLines(cdnPath, cdnCIDRs); err != nil {
+			warn("writing cidr_cdn_excluded.txt (continuing): %v", err)
+		}
+		warn("%d CDN-owned CIDR(s) excluded from IP expansion/scan (e.g. %s) — shared CDN edges; reach services by hostname (M5), not by scanning these IPs", len(cdnCIDRs), cdnCIDRs[0])
 	}
 	if err := writeLines(tldPath, tldLines); err != nil {
 		return modules.Output{}, fmt.Errorf("infra: writing tlds_alive.txt: %w", err)
 	}
 
-	// mapcidr (expansion IP) et dnsx -ptr consomment tous deux cidr_ranges,
-	// mais dnsx -ptr n'a pas besoin d'attendre la sortie de mapcidr (RECON.md
-	// pipe directement les CIDR dans les deux), donc en parallèle aussi.
+	// Expansion en IP : on borne aussi les plages trop larges (même seuil que le
+	// PTR) pour ne pas injecter des dizaines de milliers d'IP dans ips_asn.txt,
+	// même si la détection CDN laisse passer une route.
+	maxBits := m.ptrMaxHostBits()
+	expandList := make([]string, 0, len(ownCIDRs))
+	for _, c := range ownCIDRs {
+		if ptrTooLarge(c, maxBits) {
+			warn("ips_asn: skipping expansion of %s (partie hôte > %d bits, trop d'IP pour un scan utile)", c, maxBits)
+			continue
+		}
+		expandList = append(expandList, c)
+	}
+
+	// mapcidr (expansion IP) et dnsx -ptr consomment les CIDR sans dépendance
+	// mutuelle (RECON.md les pipe aux deux), donc en parallèle.
 	var ips []string
 	var ptrLines []string
-	if len(cidrList) > 0 {
+	if len(ownCIDRs) > 0 {
 		g = errgroup.Group{}
 		g.Go(func() error {
-			ips = m.expandCIDRs(ctx, cidrList)
+			if len(expandList) > 0 {
+				ips = m.expandCIDRs(ctx, expandList)
+			}
 			return nil
 		})
 		g.Go(func() error {
-			ptrLines = m.resolvePTR(ctx, cidrList)
+			ptrLines = m.resolvePTR(ctx, ownCIDRs)
 			return nil
 		})
 		g.Wait()
@@ -143,8 +170,8 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 			"ptr_domains": ptrPath,
 			"tlds_alive":  tldPath,
 		},
-		Summary: fmt.Sprintf("%d ASN, %d CIDR ranges, %d IPs, %d PTR records, %d alive TLD variants",
-			len(asns), len(cidrList), len(ips), len(ptrLines), len(tldLines)),
+		Summary: fmt.Sprintf("%d ASN, %d CIDR ranges (%d CDN excluded), %d IPs, %d PTR records, %d alive TLD variants",
+			len(asns), len(ownCIDRs), len(cdnCIDRs), len(ips), len(ptrLines), len(tldLines)),
 		Count: len(ips),
 	}, nil
 }
@@ -305,6 +332,60 @@ func ptrTooLarge(cidr string, maxHostBits int) bool {
 	}
 	ones, bits := ipnet.Mask.Size()
 	return bits-ones > maxHostBits
+}
+
+// cdnNets : plages d'edges CDN partagés qu'il ne faut PAS traiter comme l'infra
+// de la cible. Un service derrière CDN se résout vers ces IP ; les y scanner
+// (ips_asn.txt -> portscan/tlsx/vhost) serait un scan de masse d'IP hors-scope,
+// lent et sans valeur. Liste volontairement centrée sur Cloudflare (cas le plus
+// fréquent du fronting bug bounty) ; extensible (Fastly/Akamai/…).
+var cdnNets = parseCIDRs([]string{
+	// Cloudflare IPv4 — https://www.cloudflare.com/ips-v4
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+})
+
+func parseCIDRs(cidrs []string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// isCDNCIDR indique si un CIDR (ou une IP nue) tombe dans une plage CDN connue.
+func isCDNCIDR(cidr string) bool {
+	cidr = strings.TrimSpace(cidr)
+	ip, _, err := net.ParseCIDR(cidr)
+	if err != nil {
+		ip = net.ParseIP(cidr) // peut-être une IP nue
+	}
+	if ip == nil {
+		return false
+	}
+	for _, n := range cdnNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// partitionCDN sépare les CIDR attribuables à la cible (own) des edges CDN
+// partagés (cdn), en préservant l'ordre.
+func partitionCDN(cidrs []string) (own, cdn []string) {
+	for _, c := range cidrs {
+		if isCDNCIDR(c) {
+			cdn = append(cdn, c)
+		} else {
+			own = append(own, c)
+		}
+	}
+	return own, cdn
 }
 
 // gcVersionRe extrait la version go1.NN que le panic de
