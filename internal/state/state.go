@@ -46,6 +46,17 @@ type Entry struct {
 	Error      string            `json:"error,omitempty"`
 }
 
+// Duration renvoie le temps d'exécution du module (FinishedAt - StartedAt), ou
+// 0 si l'un des deux horodatages manque (module jamais fini, ou entrée d'un
+// ancien state.json sans StartedAt). Utile pour objectiver les modules lents et
+// le réglage des timeouts dédiés.
+func (e Entry) Duration() time.Duration {
+	if e.StartedAt.IsZero() || e.FinishedAt.IsZero() || e.FinishedAt.Before(e.StartedAt) {
+		return 0
+	}
+	return e.FinishedAt.Sub(e.StartedAt)
+}
+
 // State est indexé par nom de module (modules.Module.Name()), une seule
 // entrée par module : un rerun écrase le précédent résultat. mu protège
 // Entries/Save : le pipeline (recon-cli scan) fait tourner plusieurs

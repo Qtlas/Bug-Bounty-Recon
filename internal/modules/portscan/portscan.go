@@ -27,6 +27,13 @@ import (
 
 const Name = "portscan"
 
+// nmapHostTimeout borne la durée d'un `nmap -sV -sC` PAR IP. `-sC` (scripts par
+// défaut) peut traîner indéfiniment sur un hôte filtré/lent et manger le budget
+// global. `--host-timeout` est la protection idiomatique de nmap : il abandonne
+// l'hôte proprement et imprime quand même ce qu'il a déjà, qu'on capture via
+// stdout (contrairement à un kill par ctx qui ne laisse rien flusher).
+const nmapHostTimeout = "5m"
+
 type Module struct {
 	cfg *config.Config
 	run *runner.Runner
@@ -147,13 +154,17 @@ func (m *Module) runNmap(ctx context.Context, byIP map[string][]string, outPath 
 			defer func() { <-sem }()
 
 			ports := strings.Join(byIP[ip], ",")
-			args := []string{"-sV", "-sC", "-p", ports, ip}
+			args := []string{"-sV", "-sC", "--host-timeout", nmapHostTimeout, "-p", ports, ip}
 			result, err := m.run.Run(ctx, "nmap", args, nil)
-			if err != nil {
-				warn("nmap on %s failed (continuing): %v", ip, err)
-				return nil
+			// Garde le partiel : `--host-timeout` peut faire sortir nmap en code
+			// non nul tout en ayant imprimé des résultats utiles ; on ne jette pas
+			// ce stdout. On ne journalise l'échec que s'il n'a vraiment rien produit.
+			if result != nil {
+				outputs[i] = result.Stdout
 			}
-			outputs[i] = result.Stdout
+			if err != nil && (result == nil || strings.TrimSpace(result.Stdout) == "") {
+				warn("nmap on %s failed (continuing): %v", ip, err)
+			}
 			return nil
 		})
 	}
