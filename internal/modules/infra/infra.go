@@ -1,8 +1,8 @@
-// Package infra implements infrastructure mapping. Independent of the
-// subdomain-enumeration branch (it needs only domain/org_name): asnmap +
-// mapcidr + dnsx -ptr to map the target's full ASN, metabigor as a complement
-// if org_name is set, plus TLD expansion (direct HTTP probe, no external
-// binary required for that part).
+// Package infra implémente M3 (infra_mapping), voir RECON.md. Indépendant de
+// M1/M2 (n'a besoin que de domain/org_name, pas de subs_passive.txt) :
+// asnmap + mapcidr + dnsx -ptr pour cartographier l'ASN complet de la
+// target, metabigor en complément si org_name est fourni, plus l'expansion
+// TLD (probe HTTP direct, pas de binaire externe requis pour cette partie).
 package infra
 
 import (
@@ -21,17 +21,19 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "infra"
 
-// commonTLDs is a deliberately small list of the TLDs most relevant to this
-// kind of recon: not the full IANA list (~1500 entries, high network cost for
-// little gain). Large organizations that neglect an extension usually do so
-// on a commercial or generic TLD close to their name, not an obscure ccTLD.
+// commonTLDs est une liste volontairement restreinte aux TLDs les plus
+// pertinents en bug bounty (voir RECON.md, "TLD expansion") : pas la liste
+// IANA complète (~1500 entrées, coût réseau élevé pour peu de gain), les
+// grosses organisations qui négligent une extension le font sur une TLD
+// commerciale ou générique proche de leur nom, pas sur un TLD ccTLD obscur.
 var commonTLDs = []string{
 	"com", "net", "org", "io", "co", "dev", "app", "xyz", "info", "biz",
 	"cloud", "tech", "online", "site", "store", "shop", "top", "club",
@@ -58,8 +60,9 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn returns nil: infra maps the ASN/org from domain/org_name
-// directly, in parallel with the subdomain-enumeration branch.
+// DependsOn renvoie nil : M3 mappe l'ASN/l'org à partir de domain/org_name
+// directement, en parallèle de M1/M2, voir le graphe de dépendances de
+// RECON.md.
 func (m *Module) DependsOn() []string { return nil }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -70,8 +73,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("infra: creating output dir: %w", err)
 	}
 
-	// ASN/CIDR discovery and TLD expansion are independent of each other, run
-	// in parallel (intra-module concurrency).
+	// asn.txt / cidr_ranges.txt et l'expansion TLD sont indépendants l'un de
+	// l'autre, lancés en parallèle (2e niveau de parallélisme, intra-module,
+	// comme M1/M2).
 	var asns, cidrs map[string]struct{}
 	var tldLines []string
 	var g errgroup.Group
@@ -102,9 +106,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("infra: writing tlds_alive.txt: %w", err)
 	}
 
-	// mapcidr (IP expansion) and dnsx -ptr both consume cidr_ranges, but
-	// dnsx -ptr does not need to wait for mapcidr's output, so they run in
-	// parallel too.
+	// mapcidr (expansion IP) et dnsx -ptr consomment tous deux cidr_ranges,
+	// mais dnsx -ptr n'a pas besoin d'attendre la sortie de mapcidr (RECON.md
+	// pipe directement les CIDR dans les deux), donc en parallèle aussi.
 	var ips []string
 	var ptrLines []string
 	if len(cidrList) > 0 {
@@ -145,10 +149,11 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// discoverASN runs `asnmap -d domain -silent`, which returns either ASN
-// numbers or CIDRs directly depending on the target. Both forms are detected
-// by regex; for each ASN found, `asnmap -a {asn} -silent` fills in its CIDRs,
-// in parallel.
+// discoverASN lance `asnmap -d domain -silent`, qui renvoie tantôt des
+// numéros d'ASN, tantôt des CIDR directement selon la target (comportement
+// non garanti sans run réel, voir STATE.md). Les deux formes sont détectées
+// par regex ; pour chaque ASN trouvé, `asnmap -a {asn} -silent` complète
+// avec ses CIDR, en parallèle.
 func (m *Module) discoverASN(ctx context.Context, domain, orgName string) (asns, cidrs map[string]struct{}) {
 	asns = make(map[string]struct{})
 	cidrs = make(map[string]struct{})
@@ -202,11 +207,12 @@ func (m *Module) discoverASN(ctx context.Context, domain, orgName string) (asns,
 	return asns, cidrs
 }
 
-// pdcpEnv returns the PDCP_API_KEY environment variable if
-// api_keys.pdcp_api_key is set, nil otherwise. asnmap refuses to run without
-// ProjectDiscovery Cloud authentication; without a key provided here, the
-// alternative is `asnmap -auth` once outside this tool, which persists the
-// key in asnmap's own config.
+// pdcpEnv renvoie la variable d'environnement PDCP_API_KEY si
+// api_keys.pdcp_api_key est configuré, nil sinon. asnmap refuse de tourner
+// sans authentification ProjectDiscovery Cloud ("[FTL] please recheck or
+// recreate your API key and retry", constaté sur un run réel) ; sans clé
+// fournie ici, l'alternative est `asnmap -auth` une fois en dehors de
+// recon-cli, qui persiste la clé dans la config d'asnmap lui-même.
 func (m *Module) pdcpEnv() []string {
 	if m.cfg.APIKeys.PDCPAPIKey == "" {
 		return nil
@@ -214,18 +220,19 @@ func (m *Module) pdcpEnv() []string {
 	return []string{"PDCP_API_KEY=" + m.cfg.APIKeys.PDCPAPIKey}
 }
 
-// metabigorEnv works around a panic at metabigor startup: its dependency
-// go4.org/unsafe/assume-no-moving-gc panics if the Go toolchain used to
-// compile it (via `go install`) is newer than the versions it recognizes as
-// safe, unless explicitly given the go-ahead for that version — exactly what
-// the panic message itself suggests. Go's GC has not become moving; only the
-// library's allow-list is behind.
+// metabigorEnv contourne un panic au démarrage de metabigor observé sur un
+// run réel : sa dépendance go4.org/unsafe/assume-no-moving-gc panique si le
+// toolchain Go utilisé pour la compilation (via `go install`) est plus
+// récent que les versions qu'elle reconnaît comme sûres, sauf si on lui
+// donne explicitement le feu vert pour cette version — exactement ce que le
+// message de panic lui-même suggère de faire. Le GC de Go n'est pas devenu
+// déplaçant entre-temps, seule la liste blanche de la lib est en retard.
 func metabigorEnv() []string {
 	return []string{"ASSUME_NO_MOVING_GC_UNSAFE_RISK_IT_WITH=" + goMajorMinor()}
 }
 
-// goMajorMinor returns "go1.26" from runtime.Version() (e.g. "go1.26.0"), the
-// format ASSUME_NO_MOVING_GC_UNSAFE_RISK_IT_WITH expects.
+// goMajorMinor renvoie "go1.26" à partir de runtime.Version() (ex.
+// "go1.26.0"), le format attendu par ASSUME_NO_MOVING_GC_UNSAFE_RISK_IT_WITH.
 func goMajorMinor() string {
 	v := strings.TrimPrefix(runtime.Version(), "go")
 	parts := strings.SplitN(v, ".", 3)
@@ -235,9 +242,10 @@ func goMajorMinor() string {
 	return "go" + parts[0] + "." + parts[1]
 }
 
-// expandCIDRs pipes all found CIDRs at once into `mapcidr -silent` (mapcidr
-// reads each line of stdin, so a single grouped call produces the same result
-// without re-running the binary N times).
+// expandCIDRs pipe tous les CIDR trouvés en une seule fois dans `mapcidr
+// -silent` (RECON.md documente un appel par CIDR via `echo {cidr} |`, mais
+// mapcidr lit chaque ligne de stdin, donc un seul appel groupé produit le
+// même résultat sans relancer le binaire N fois).
 func (m *Module) expandCIDRs(ctx context.Context, cidrs []string) []string {
 	result, err := m.run.RunWithInput(ctx, "mapcidr", []string{"-silent"}, strings.Join(cidrs, "\n"), nil)
 	if err != nil {
@@ -247,17 +255,17 @@ func (m *Module) expandCIDRs(ctx context.Context, cidrs []string) []string {
 	return linesOf(result.Stdout)
 }
 
-// resolvePTR pipes the CIDRs into `dnsx -silent -resp-only -ptr`, after
-// dropping ranges that are too large (m.ptrMaxHostBits), with a dedicated
-// deadline (m.ptrTimeout) and output streamed live (otherwise infra stays a
-// silent "RUN" during the whole sweep). All three bounds are overridable per
-// target via rate_limits.per_module.infra.
+// resolvePTR pipe les CIDR dans `dnsx -silent -resp-only -ptr` (RECON.md),
+// après avoir écarté les plages trop larges (m.ptrMaxHostBits), avec une
+// échéance dédiée (m.ptrTimeout) et la sortie streamée en direct (sinon infra
+// reste en "RUN" muet pendant tout le sweep). Les trois bornes sont
+// surchargeables par target via rate_limits.per_module.infra.
 func (m *Module) resolvePTR(ctx context.Context, cidrs []string) []string {
 	maxBits := m.ptrMaxHostBits()
 	targets := make([]string, 0, len(cidrs))
 	for _, c := range cidrs {
 		if ptrTooLarge(c, maxBits) {
-			warn("dnsx -ptr: skipping %s (host part > %d bits, reverse DNS too costly)", c, maxBits)
+			warn("dnsx -ptr: skipping %s (partie hôte > %d bits, reverse DNS trop coûteux)", c, maxBits)
 			continue
 		}
 		targets = append(targets, c)
@@ -272,10 +280,11 @@ func (m *Module) resolvePTR(ctx context.Context, cidrs []string) []string {
 
 	onLine := func(line string) { fmt.Fprintf(os.Stderr, "infra: dnsx-ptr: %s\n", line) }
 	args := []string{"-silent", "-resp-only", "-ptr", "-t", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}
+	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.RPSFor(Name))...)
 	result, err := m.run.RunWithInput(ctx, "dnsx", args, strings.Join(targets, "\n"), onLine)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			warn("dnsx -ptr exceeded its dedicated %s budget (partial results kept, continuing)", timeout)
+			warn("dnsx -ptr exceeded its dedicated %s budget (résultats partiels gardés, on continue)", timeout)
 		} else {
 			warn("dnsx -ptr failed (continuing): %v", err)
 		}
@@ -283,12 +292,12 @@ func (m *Module) resolvePTR(ctx context.Context, cidrs []string) []string {
 	if result == nil {
 		return nil
 	}
-	return linesOf(result.Stdout) // partial kept on timeout
+	return linesOf(result.Stdout) // partiel conservé en cas de timeout
 }
 
-// ptrTooLarge reports whether a CIDR holds too many IPs for a reasonable
-// reverse DNS (host part > maxHostBits). A non-CIDR entry (a bare IP) is let
-// through: dnsx handles it directly.
+// ptrTooLarge indique si un CIDR contient trop d'IP pour un reverse DNS
+// raisonnable (partie hôte > maxHostBits). Une entrée qui n'est pas un CIDR
+// (IP seule) est laissée passer : dnsx la gère directement.
 func ptrTooLarge(cidr string, maxHostBits int) bool {
 	_, ipnet, err := net.ParseCIDR(cidr)
 	if err != nil {
@@ -298,29 +307,30 @@ func ptrTooLarge(cidr string, maxHostBits int) bool {
 	return bits-ones > maxHostBits
 }
 
-// gcVersionRe extracts the go1.NN version that the
-// go4.org/unsafe/assume-no-moving-gc panic asks for in its own message
+// gcVersionRe extrait la version go1.NN que le panic de
+// go4.org/unsafe/assume-no-moving-gc réclame dans son propre message
 // (`... ASSUME_NO_MOVING_GC_UNSAFE_RISK_IT_WITH=go1.NN set.`).
 var gcVersionRe = regexp.MustCompile(`ASSUME_NO_MOVING_GC_UNSAFE_RISK_IT_WITH=(go1\.\d+)`)
 
-// defaultMetabigorTimeout bounds metabigor independently of the module's
-// global budget. `metabigor net --org` scrapes external sources with no
-// internal timeout: without this dedicated deadline, a slow source would hold
-// up the whole infra -> merge -> alive branch. Since metabigor is only a
-// complement to asnmap (warn-and-continue), we prefer to abandon it after a
-// few minutes rather than hold back the DAG. Overridable per target via
+// defaultMetabigorTimeout borne metabigor indépendamment du budget global du
+// module (rate_limits : 30 min par défaut, partagé par toutes les commandes
+// d'infra). metabigor net --org scrape des sources externes sans timeout
+// interne : sans cette échéance dédiée, une source lente bloquerait toute la
+// branche infra -> merge -> M5... jusqu'à 30 min. Comme metabigor n'est qu'un
+// complément d'asnmap (warn-and-continue), on préfère l'abandonner au bout de
+// quelques minutes plutôt que de retenir le DAG. Surchargeable par target via
 // rate_limits.per_module.infra.metabigor_timeout_minutes.
 const defaultMetabigorTimeout = 4 * time.Minute
 
-// Default bounds for dnsx -ptr, overridable per target via
-// rate_limits.per_module.infra (see config.ModuleRateLimit).
+// Valeurs par défaut des bornes de dnsx -ptr, surchargeables par target via
+// rate_limits.per_module.infra (voir config.ModuleRateLimit).
 const (
 	defaultPTRTimeout     = 10 * time.Minute
-	defaultPTRMaxHostBits = 16 // /16 IPv4 = 65536 IPs
+	defaultPTRMaxHostBits = 16 // /16 IPv4 = 65536 IP
 )
 
-// limits returns the per_module.infra override (zero-value if absent: reading
-// a nil map is safe in Go).
+// limits renvoie l'override per_module.infra (zéro-value si absent : lecture
+// d'une map nil sûre en Go).
 func (m *Module) limits() config.ModuleRateLimit { return m.cfg.RateLimits.PerModule[Name] }
 
 func (m *Module) metabigorTimeout() time.Duration {
@@ -344,23 +354,23 @@ func (m *Module) ptrMaxHostBits() int {
 	return defaultPTRMaxHostBits
 }
 
-// runMetabigor runs metabigor with the assume-no-moving-gc guard. Subtlety:
-// that guard compares the environment variable to the Go version *metabigor
-// itself* was built with (via `go install`), not this tool's. When they
-// differ (metabigor installed with an older toolchain than the one that built
-// this tool), the value derived from runtime.Version() does not match and
-// metabigor panics anyway. We then read the exact version the panic message
-// asks for and retry once with it — self-correcting whatever metabigor's
-// toolchain is.
+// runMetabigor lance metabigor avec le garde-fou assume-no-moving-gc.
+// Subtilité : ce garde-fou compare la variable d'environnement à la version
+// Go avec laquelle *metabigor lui-même* a été compilé (via `go install`), pas
+// celle de recon-mcp. Quand les deux diffèrent (metabigor installé avec un
+// toolchain plus ancien que celui qui a buildé recon-mcp), la valeur dérivée
+// de runtime.Version() ne correspond pas et metabigor panique quand même. On
+// lit alors la version exacte que le message de panic réclame et on réessaie
+// une fois avec — auto-correctif quel que soit le toolchain de metabigor.
 func (m *Module) runMetabigor(ctx context.Context, args []string, stdin string) (*runner.Result, error) {
-	// Dedicated deadline (see defaultMetabigorTimeout); combines with the
-	// runner timeout (shortest wins) and with a quit.
+	// Échéance dédiée (voir defaultMetabigorTimeout) ; se combine avec le
+	// timeout du runner (le plus court des deux l'emporte) et avec un quit.
 	timeout := m.metabigorTimeout()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Stream the output live: metabigor prints nothing otherwise and infra
-	// stays a silent "RUN"; this shows it is working (and what it finds).
+	// Stream la sortie en direct : metabigor n'affiche rien sinon et infra
+	// reste en "RUN" muet ; on voit ainsi qu'il travaille (et quoi il trouve).
 	onLine := func(line string) { fmt.Fprintf(os.Stderr, "infra: metabigor: %s\n", line) }
 
 	result, err := m.run.RunWithInputEnv(ctx, "metabigor", args, stdin, metabigorEnv(), onLine)
@@ -370,16 +380,17 @@ func (m *Module) runMetabigor(ctx context.Context, args []string, stdin string) 
 			result, err = m.run.RunWithInputEnv(ctx, "metabigor", args, stdin, env, onLine)
 		}
 	}
-	// Our dedicated deadline fired: give a precise message (the runner would
-	// otherwise report its own 30-min timeout, misleading here).
+	// Notre échéance dédiée a sauté : message précis (le runner, lui, afficherait
+	// son propre timeout de 30 min, trompeur ici).
 	if ctx.Err() == context.DeadlineExceeded {
-		return result, fmt.Errorf("metabigor exceeded its dedicated %s budget (complement to asnmap, abandoned)", timeout)
+		return result, fmt.Errorf("metabigor exceeded its dedicated %s budget (complément d'asnmap, abandonné)", timeout)
 	}
 	return result, err
 }
 
-// metabigorOrgIPs pipes org_name into `metabigor net --org`, complementing
-// asnmap with IPs registered to the organization via other sources.
+// metabigorOrgIPs pipe org_name dans `metabigor net --org` (RECON.md),
+// complète asnmap avec des IPs enregistrées à l'organisation via d'autres
+// sources.
 func (m *Module) metabigorOrgIPs(ctx context.Context, orgName string) []string {
 	result, err := m.runMetabigor(ctx, []string{"net", "--org"}, orgName)
 	if err != nil {
@@ -395,9 +406,11 @@ func (m *Module) metabigorOrgIPs(ctx context.Context, orgName string) []string {
 	return ips
 }
 
-// expandTLDs tests, for the base name extracted from `domain`, each TLD in
-// commonTLDs other than the one already used, in parallel (pool bounded by
-// ThreadsFor). No external binary: a direct HTTP request.
+// expandTLDs teste, pour le nom de base extrait de `domain`, chaque TLD de
+// commonTLDs autre que celui déjà utilisé, en parallèle (pool borné à
+// ThreadsFor, cohérent avec le 3e niveau de parallélisme "-t threads"
+// documenté dans RECON.md). Pas de binaire externe : requête HTTP directe,
+// équivalent du `... | httpx -mc 200` documenté en alternative.
 func (m *Module) expandTLDs(ctx context.Context, domain string) []string {
 	base, currentTLD := splitBaseTLD(domain)
 	if base == "" {
@@ -460,10 +473,10 @@ func probeAlive(ctx context.Context, client *http.Client, host string) (int, boo
 	return 0, false
 }
 
-// splitBaseTLD extracts a plausible base name for expansion (e.g.
-// "target.com" -> "target", "com"). Deliberately simple heuristic: it does
-// not handle compound TLDs (co.uk) correctly, acceptable for a cheap default
-// module.
+// splitBaseTLD extrait un nom de base plausible pour l'expansion (ex.
+// "target.com" -> "target", "com"). Heuristique volontairement simple : ne
+// gère pas les TLD composés (co.uk) correctement (donnerait base="target",
+// tld="co", ratant .uk), acceptable pour un module "bon marché" par défaut.
 func splitBaseTLD(domain string) (base, tld string) {
 	parts := strings.Split(domain, ".")
 	if len(parts) < 2 {

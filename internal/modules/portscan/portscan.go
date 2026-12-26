@@ -1,10 +1,12 @@
-// Package portscan implements port scanning and fingerprinting: naabu
-// (open-port discovery) then nmap -sV -sC per IP in parallel (bounded by
-// ThreadsFor) over the ports naabu found for that IP.
+// Package portscan implémente M11 (port_scan_fingerprint), voir RECON.md.
+// naabu (découverte de ports ouverts) puis nmap -sV -sC par IP en parallèle
+// (borné par ThreadsFor) sur les ports que naabu a trouvés pour cette IP.
 //
-// Note: naabu's `-o` output is "ip:port", which `nmap -iL` cannot interpret
-// (it expects a host list, not "host:port"). We therefore parse open_ports
-// into map[ip][]port and run one targeted nmap per IP with the right `-p`.
+// Déviation actée par rapport à la commande littérale de RECON.md
+// (`nmap -iL open_ports.txt`) : la sortie naabu `-o` est au format
+// "ip:port", que `nmap -iL` ne sait pas interpréter (il attend une liste
+// d'hosts, pas "host:port"). On parse donc open_ports.txt en
+// map[ip][]port pour lancer un nmap ciblé par IP avec les bons `-p`.
 package portscan
 
 import (
@@ -18,9 +20,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "portscan"
@@ -36,8 +38,9 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes ips_asn.txt, the output of infra. Without it, there is
-// nothing to scan.
+// DependsOn : consomme ips_asn.txt, la sortie de M3. RECON.md liste M11
+// comme "quasi-indépendant" en prose mais son Input déclaré est
+// explicitement ips_asn.txt : sans lui, rien à scanner.
 func (m *Module) DependsOn() []string { return []string{"infra"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -51,13 +54,20 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("portscan: writing unique_ips.txt: %w", err)
 	}
 
+	// Débit naabu (paquets/s) : plafond global `-r`/`default_rps` s'il est
+	// posé pour ce module, sinon le défaut historique de 2000.
+	naabuRate := "2000"
+	if r := m.cfg.RPSFor(Name); r > 0 {
+		naabuRate = strconv.Itoa(r)
+	}
+
 	openPortsPath := filepath.Join(in.OutputDir, "open_ports.txt")
-	openPorts := m.runNaabu(ctx, uniqueIPsPath, openPortsPath, []string{"-exclude-ports", "80,443", "-rate", "2000"})
+	openPorts := m.runNaabu(ctx, uniqueIPsPath, openPortsPath, []string{"-exclude-ports", "80,443", "-rate", naabuRate})
 
 	var fullScanCount int
 	if m.cfg.Modules.FullPorts {
 		fullPath := filepath.Join(in.OutputDir, "ports_fullscan.txt")
-		full := m.runNaabu(ctx, uniqueIPsPath, fullPath, []string{"-p", "-", "-exclude-ports", "80,443,8080,8000,8888"})
+		full := m.runNaabu(ctx, uniqueIPsPath, fullPath, []string{"-p", "-", "-exclude-ports", "80,443,8080,8000,8888", "-rate", naabuRate})
 		fullScanCount = len(full)
 	}
 
@@ -79,8 +89,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	return modules.Output{Files: files, Summary: summary, Count: len(openPorts)}, nil
 }
 
-// runNaabu writes its output via -o, then we re-read it to return it as
-// "ip:port" lines usable by the rest of the module.
+// runNaabu écrit sa sortie via -o (RECON.md), puis on la relit pour la
+// retourner sous forme de lignes "ip:port" exploitables par le reste du
+// module.
 func (m *Module) runNaabu(ctx context.Context, ipsPath, outPath string, extraArgs []string) []string {
 	args := append([]string{"-l", ipsPath, "-o", outPath}, extraArgs...)
 	if _, err := m.run.Run(ctx, "naabu", args, nil); err != nil {
@@ -104,8 +115,8 @@ func groupByIP(openPorts []string) map[string][]string {
 	return byIP
 }
 
-// runNmap runs one `nmap -sV -sC -p {ports} {ip}` per IP, in parallel
-// (bounded by ThreadsFor), and concatenates the outputs into a single file.
+// runNmap lance un `nmap -sV -sC -p {ports} {ip}` par IP, en parallèle
+// (borné par ThreadsFor), et concatène les sorties dans un seul fichier.
 func (m *Module) runNmap(ctx context.Context, byIP map[string][]string, outPath string) {
 	if len(byIP) == 0 {
 		writeLines(outPath, nil)

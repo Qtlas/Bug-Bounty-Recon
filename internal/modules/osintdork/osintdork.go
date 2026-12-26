@@ -1,9 +1,14 @@
-// Package osintdork implements search-engine dorking. It issues direct HTTP
-// requests to DuckDuckGo's HTML endpoint (no JS rendering needed, no captcha
-// in reasonable use), which covers the goal (public indexing of sensitive
-// content) with a far lower blocking risk than scripting a full browser
-// against Google. Known limitation: less exhaustive than a real Google
-// engine.
+// Package osintdork implémente MB (smart_osint_dorking), voir RECON.md,
+// avec une simplification volontaire : RECON.md documente
+// undetected_chromedriver (navigateur headless piloté par script) pour
+// dorker Google avec évasion de captcha. Réécrire cet équivalent en Go est
+// un sous-projet à part entière (navigateur headless + gestion de captcha),
+// hors de portée d'une implémentation directe fiable. À la place : requêtes
+// HTTP directes sur le point d'entrée HTML de DuckDuckGo (pas de rendu JS
+// nécessaire, pas de captcha rencontré en usage raisonnable), qui couvre le
+// même besoin (indexation publique de contenu sensible) avec un risque de
+// blocage largement moindre que scripter Google. Limitation connue,
+// documentée dans STATE.md : moins exhaustif qu'un vrai moteur Google.
 package osintdork
 
 import (
@@ -19,16 +24,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "osintdork"
 
-// maxConcurrentQueries stays deliberately low: hammering a search engine is
-// the shortest path to a block, unlike bruteforcing the target's own
-// infrastructure where we control the pace via rate_limits.
+// maxConcurrentQueries reste volontairement bas : scripter un moteur de
+// recherche agressivement est le chemin le plus court vers un blocage,
+// contrairement au bruteforce DNS/HTTP sur l'infra de la target elle-même
+// où on contrôle le rythme via rate_limits.
 const maxConcurrentQueries = 2
 
 type dorkResult struct {
@@ -48,9 +54,10 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: the contextual dorks need the URL categories from urldiscovery
-// and the fingerprint from alive (tech_stack.json). The generic dorks do not,
-// but run in the same module, no reason to split.
+// DependsOn : les dorks contextuels ont besoin des catégories d'URLs de M7
+// et du fingerprint de M5 (tech_stack.json), voir RECON.md. Les dorks
+// génériques (Google Sheets) n'en ont pas besoin mais tournent dans le même
+// module, pas de raison de fragmenter.
 func (m *Module) DependsOn() []string { return []string{"urldiscovery", "alive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -71,9 +78,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 			defer func() { <-sem }()
 			urls := m.searchDuckDuckGo(ctx, d.Query)
 			resultsCh <- dorkResult{Query: d.Query, Category: d.Category, URLs: urls}
-			// Polite pause between two search queries: unlike bruteforcing the
-			// target's infrastructure, here we query a third party (DuckDuckGo)
-			// we do not want to hit in bursts.
+			// Pause polie entre deux requêtes de recherche : contrairement au
+			// bruteforce sur l'infra de la target, ici on interroge un tiers
+			// (DuckDuckGo) qu'on ne veut pas solliciter en rafale.
 			select {
 			case <-time.After(2 * time.Second):
 			case <-ctx.Done():
@@ -121,8 +128,9 @@ type dork struct {
 	Category string
 }
 
-// genericDorks does not depend on the context from alive/urldiscovery: a leak
-// of internal Google Sheets is worth checking by default on any target.
+// genericDorks ne dépend pas du contexte M5/M7 (RECON.md) : la fuite de
+// Google Sheets internes vaut le coup par défaut sur n'importe quelle
+// target.
 func genericDorks(domain string) []dork {
 	return []dork{
 		{Query: fmt.Sprintf(`site:docs.google.com/spreadsheets "%s"`, domain), Category: "google_sheets_leak"},
@@ -130,9 +138,10 @@ func genericDorks(domain string) []dork {
 	}
 }
 
-// contextualDorks derives dorks from what urldiscovery already observed: a
-// path prefix seen in idor_candidates.txt/admin_urls.txt becomes an `inurl:`
-// dork to check for indexing (e.g. `/user/order/{id}` -> `inurl:/user/order`).
+// contextualDorks dérive des dorks à partir de ce que M7 a déjà observé :
+// un préfixe de path vu dans idor_candidates.txt/admin_urls.txt devient un
+// dork `inurl:` pour vérifier une indexation via robots.txt mal configuré
+// (RECON.md, exemple `/user/order/{id}` -> `inurl:/user/order`).
 func contextualDorks(domain, outputDir string) []dork {
 	var dorks []dork
 	seen := make(map[string]struct{})
@@ -155,8 +164,9 @@ func contextualDorks(domain, outputDir string) []dork {
 	return dorks
 }
 
-// pathPrefix keeps the first two path segments of a URL (e.g.
-// "/user/order/42" -> "/user/order").
+// pathPrefix garde les deux premiers segments du path d'une URL (ex.
+// "/user/order/42" -> "/user/order"), le niveau de généralité documenté par
+// l'exemple de RECON.md.
 func pathPrefix(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -174,9 +184,9 @@ func pathPrefix(rawURL string) string {
 
 var ddgResultLinkRe = regexp.MustCompile(`uddg=([^&"]+)`)
 
-// searchDuckDuckGo queries DuckDuckGo's HTML endpoint (no JS rendering
-// required) and extracts the target URLs from the result links (the uddg
-// parameter, see ddgResultLinkRe).
+// searchDuckDuckGo interroge le endpoint HTML de DuckDuckGo (pas de rendu
+// JS requis) et extrait les URLs cibles des liens de résultat (paramètre
+// uddg, voir ddgResultLinkRe).
 func (m *Module) searchDuckDuckGo(ctx context.Context, query string) []string {
 	endpoint := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)

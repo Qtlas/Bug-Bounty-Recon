@@ -1,10 +1,10 @@
-// Package githubintel implements GitHub/source-code intelligence. Nearly
-// independent of the rest of the pipeline (needs only domain/org_name/
-// github_token): DependsOn() -> nil, so it can run in parallel with the whole
-// chain. GitDorker, metafinder and git-wild-hunt are invoked directly by
-// their name on PATH (installed as commands, not referenced via tool_paths);
-// GitDorker and git-wild-hunt have variable-case names, resolved via
-// runner.FirstInstalled.
+// Package githubintel implémente M10 (github_source_intel), voir RECON.md.
+// Quasi-indépendant du reste du pipeline (n'a besoin que de domain/org_name/
+// github_token) : DependsOn() -> nil, peut tourner en parallèle de toute la
+// chaîne M1..M13. GitDorker, metafinder et git-wild-hunt sont invoqués
+// directement par leur nom sur le PATH (installés comme commandes, pas
+// référencés via tool_paths) ; GitDorker et git-wild-hunt ont un nom à casse
+// variable, résolu par runner.FirstInstalled.
 package githubintel
 
 import (
@@ -18,9 +18,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "githubintel"
@@ -36,8 +36,8 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn returns nil: independent, consumes only domain/org_name/
-// github_token.
+// DependsOn renvoie nil : indépendant, ne consomme que domain/org_name/
+// github_token, voir RECON.md.
 func (m *Module) DependsOn() []string { return nil }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -140,9 +140,9 @@ func (m *Module) runGitWildHunt(ctx context.Context, orgName, outPath string) {
 	}
 }
 
-// discoverGitlab probes candidate subdomains of a private GitLab
-// (gitlab./git./code.{domain}), and runs gitleaks against it if it responds
-// without authentication.
+// discoverGitlab teste les sous-domaines candidats d'un GitLab privé
+// (gitlab./git./code.{domain}, RECON.md), et lance gitleaks dessus s'il
+// répond sans authentification.
 func (m *Module) discoverGitlab(ctx context.Context, domain, outPath string) {
 	if domain == "" {
 		return

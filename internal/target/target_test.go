@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/state"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/state"
 )
 
-// fakeReader serves in-memory FileData indexed by path, to test the builders
-// without touching disk.
+// fakeReader sert des FileData en mémoire, indexés par chemin, pour tester
+// les builders sans toucher au disque.
 func fakeReader(files map[string]FileData) Reader {
 	return func(path string) FileData {
 		if fd, ok := files[path]; ok {
@@ -32,6 +32,8 @@ func newState(t *testing.T, entries map[string]state.Entry) *state.State {
 		t.Fatalf("state.Load: %v", err)
 	}
 	for name, e := range entries {
+		// setEntry est privé ; on passe par Record/les setters publics ne
+		// couvrent pas tous les cas, donc on sérialise/relit via Save+Load.
 		st.Entries[name] = e
 	}
 	return st
@@ -43,15 +45,15 @@ func baseCfg() *config.Config {
 
 func TestBuildReport_AssetsAndOrdering(t *testing.T) {
 	st := newState(t, map[string]state.Entry{
-		"passive":       {Status: state.StatusDone, Summary: "12 subs", Files: map[string]string{"subs_passive": "/o/subs_passive.txt"}},
+		"passive": {Status: state.StatusDone, Summary: "12 subs", Files: map[string]string{"subs_passive": "/o/subs_passive.txt"}},
 		"merge_resolve": {Status: state.StatusDone, Files: map[string]string{"all_subs": "/o/all_subs.txt"}},
-		"alive":         {Status: state.StatusDone, Files: map[string]string{"alive_subs": "/o/alive.txt", "tech_stack": "/o/tech.json"}},
-		"takeover":      {Status: state.StatusFailed, Error: "subzy missing", Files: map[string]string{"takeover_candidates": "/o/takeover.txt"}},
+		"alive":   {Status: state.StatusDone, Files: map[string]string{"alive_subs": "/o/alive.txt", "tech_stack": "/o/tech.json"}},
+		"takeover": {Status: state.StatusFailed, Error: "subzy missing", Files: map[string]string{"takeover_candidates": "/o/takeover.txt"}},
 	})
 	read := fakeReader(map[string]FileData{
-		"/o/all_subs.txt":     {Lines: 50},
-		"/o/alive.txt":        {Lines: 20},
-		"/o/takeover.txt":     {Lines: 2},
+		"/o/all_subs.txt":    {Lines: 50},
+		"/o/alive.txt":       {Lines: 20},
+		"/o/takeover.txt":    {Lines: 2},
 		"/o/subs_passive.txt": {Lines: 12},
 	})
 
@@ -60,14 +62,14 @@ func TestBuildReport_AssetsAndOrdering(t *testing.T) {
 	if rep.Target != "example.com" || rep.OrgName != "Example Inc" {
 		t.Fatalf("scope not propagated: %+v", rep)
 	}
-	// Every roadmap module present, in order.
+	// Tous les modules de la Roadmap présents, dans l'ordre.
 	if len(rep.Modules) != len(state.Roadmap) {
 		t.Fatalf("got %d modules, want %d", len(rep.Modules), len(state.Roadmap))
 	}
 	if rep.Modules[0].ID != "M1" || rep.Modules[0].Module != "passive" {
 		t.Fatalf("first module = %+v, want M1/passive", rep.Modules[0])
 	}
-	// A module that did not run is "pending".
+	// Un module non lancé est "pending".
 	byMod := map[string]ModuleReport{}
 	for _, m := range rep.Modules {
 		byMod[m.Module] = m
@@ -111,8 +113,8 @@ func TestBuildFunctionalityMap(t *testing.T) {
 		"alive": {Status: state.StatusDone, Files: map[string]string{
 			"alive_subs": "/o/alive.txt", "tech_stack": "/o/tech.json"}},
 		"urldiscovery": {Status: state.StatusDone, Files: map[string]string{
-			"all_urls":   "/o/all_urls.txt",
-			"js_urls":    "/o/js.txt",
+			"all_urls": "/o/all_urls.txt",
+			"js_urls":  "/o/js.txt",
 			"admin_urls": "/o/admin.txt",
 		}},
 	})
@@ -170,7 +172,7 @@ func TestRenderFindings(t *testing.T) {
 	for _, want := range []string{
 		"# Findings — example.com",
 		"Example Inc",
-		"Subdomains: **12**",
+		"Sous-domaines : **12**",
 		"M1 passive",
 		"sensitive_urls (2)",
 		"`https://a/.env`",
@@ -179,7 +181,7 @@ func TestRenderFindings(t *testing.T) {
 			t.Errorf("findings missing %q\n---\n%s", want, out)
 		}
 	}
-	// The error's pipes/newlines must not break the table cell.
+	// Les pipes/newlines de l'erreur ne doivent pas casser la cellule.
 	if strings.Contains(out, "pipe|broke") || strings.Contains(out, "broke\nhard") {
 		t.Errorf("md cell not escaped:\n%s", out)
 	}
@@ -190,7 +192,7 @@ func TestWrite_RoundTrip(t *testing.T) {
 	cfg := baseCfg()
 	cfg.OutputDir = dir
 
-	// A real file on disk to exercise diskReader via Write.
+	// Fichier réel sur disque pour exercer diskReader via Write.
 	allSubs := filepath.Join(dir, "all_subs.txt")
 	if err := os.WriteFile(allSubs, []byte("a.example.com\n\nb.example.com\n"), 0o644); err != nil {
 		t.Fatal(err)

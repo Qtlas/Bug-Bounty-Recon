@@ -1,8 +1,9 @@
-// Package alive implements liveness detection plus combined technology
-// fingerprinting. It is the central hub of the dependency graph: httpx first
-// determines which hosts of all_subs.txt are alive (alive_subs.txt), then
-// whatweb/webanalyze/gowitness run in parallel over that same alive_subs.txt,
-// merged into tech_stack.json.
+// Package alive implémente M5 (alive_detection_and_fingerprint + tech
+// detection combinée), voir RECON.md. Hub central du graphe de dépendances :
+// httpx détermine d'abord quels hosts de all_subs.txt sont vivants
+// (alive_subs.txt), puis whatweb/webanalyze/gowitness tournent en parallèle
+// sur ce même alive_subs.txt (3e niveau de parallélisme intra-module),
+// fusionnés en tech_stack.json.
 package alive
 
 import (
@@ -14,13 +15,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "alive"
@@ -36,23 +37,23 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes all_subs.txt, the output of merge_resolve.
+// DependsOn : consomme all_subs.txt, la sortie de merge_and_resolve.
 func (m *Module) DependsOn() []string { return []string{"merge_resolve"} }
 
-// techInfo is the per-host JSON object, merging httpx (-td), whatweb (-a 3)
-// and webanalyze.
+// techInfo est l'objet JSON par host documenté dans RECON.md, fusion de
+// httpx (-td), whatweb (-a 3) et webanalyze.
 type techInfo struct {
 	Host       string   `json:"host"`
 	StatusCode int      `json:"status_code,omitempty"`
 	Title      string   `json:"title,omitempty"`
 	Server     string   `json:"server,omitempty"`
 	Tech       []string `json:"tech,omitempty"`
-	// CDN/WAF detected by httpx: directly useful to the origin-IP module to
-	// target the hosts worth "unmasking" (behind a CDN).
+	// CDN/WAF détecté par httpx : directement utile à M4 (origin IP) pour
+	// cibler les hosts à « démasquer » (derrière Cloudflare & co).
 	CDN     bool   `json:"cdn,omitempty"`
 	CDNName string `json:"cdn_name,omitempty"`
 	CDNType string `json:"cdn_type,omitempty"`
-	// Resolved IPs (A + AAAA) reported by httpx, useful to vhost/portscan.
+	// IPs résolues (A + AAAA) rapportées par httpx, utiles à M6/M11.
 	IPs        []string `json:"ips,omitempty"`
 	WhatwebRaw string   `json:"whatweb_raw,omitempty"`
 }
@@ -79,19 +80,16 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("alive: writing alive_enriched.txt: %w", err)
 	}
 
-	// whatweb, webanalyze and gowitness all consume alive_subs.txt and are
-	// independent: run in parallel. whatweb and webanalyze both merge into the
-	// shared `tech` map, so a mutex guards that map (gowitness does not touch
-	// it).
+	// whatweb, webanalyze et gowitness consomment tous alive_subs.txt et sont
+	// indépendants les uns des autres : lancés en parallèle.
 	if len(aliveHosts) > 0 {
-		var techMu sync.Mutex
 		var g errgroup.Group
 		g.Go(func() error {
-			m.runWhatweb(ctx, aliveSubsPath, in.OutputDir, tech, &techMu)
+			m.runWhatweb(ctx, aliveSubsPath, in.OutputDir, tech)
 			return nil
 		})
 		g.Go(func() error {
-			m.runWebanalyze(ctx, aliveSubsPath, in.OutputDir, tech, &techMu)
+			m.runWebanalyze(ctx, aliveSubsPath, in.OutputDir, tech)
 			return nil
 		})
 		g.Go(func() error {
@@ -122,8 +120,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// httpxRecord models the fields we care about in a line of `httpx -json`.
-// Fields are not guaranteed across httpx versions, tolerated absent.
+// httpxRecord modélise les champs qui nous intéressent dans une ligne JSON
+// de `httpx -json`. Champs non garantis d'une version à l'autre d'httpx,
+// tolérés absents (voir STATE.md, comme le format asnmap de M3).
 type httpxRecord struct {
 	Input      string   `json:"input"`
 	URL        string   `json:"url"`
@@ -134,34 +133,36 @@ type httpxRecord struct {
 	CDN        bool     `json:"cdn"`
 	CDNName    string   `json:"cdn_name"`
 	CDNType    string   `json:"cdn_type"`
-	A          []string `json:"a"`    // resolved IPv4
-	AAAA       []string `json:"aaaa"` // resolved IPv6
+	A          []string `json:"a"`    // IPv4 résolues
+	AAAA       []string `json:"aaaa"` // IPv6 résolues
 }
 
-// isPythonHTTPX recognizes the error signature of the Python httpx library's
-// CLI (click), served instead of ProjectDiscovery's httpx when both are
-// installed and the wrong one comes first on PATH.
+// isPythonHTTPX reconnaît la signature d'erreur du CLI de la bibliothèque
+// Python httpx (click), servi à la place du httpx de ProjectDiscovery quand
+// les deux sont installés et que le mauvais est devant sur le PATH.
 func isPythonHTTPX(stderr string) bool {
 	return strings.Contains(stderr, "Usage: httpx [OPTIONS]") || strings.Contains(stderr, "No such option")
 }
 
-// probeHTTPX pipes all hosts into a single httpx call (instead of one per
-// host), capturing the JSON line by line rather than relying on httpx's text
-// format, to produce alive_subs.txt/alive_enriched.txt in a stable format we
-// control.
+// probeHTTPX pipe tous les hosts dans un seul appel httpx (au lieu d'un par
+// host), capture le JSON ligne par ligne plutôt que de dépendre du format
+// texte de httpx pour produire nous-mêmes alive_subs.txt/alive_enriched.txt
+// avec un format stable qu'on contrôle.
 func (m *Module) probeHTTPX(ctx context.Context, hosts []string) ([]string, []string, map[string]*techInfo) {
 	tech := make(map[string]*techInfo)
 	args := []string{
 		"-status-code", "-content-length", "-web-server", "-title",
 		"-follow-redirects", "-td", "-json", "-silent",
 	}
+	args = append(args, ratelimit.ToolRateArgs("httpx", m.cfg.RPSFor(Name))...)
 	result, err := m.run.RunWithInput(ctx, "httpx", args, strings.Join(hosts, "\n"), nil)
 	if err != nil {
 		if result != nil && isPythonHTTPX(result.Stderr) {
-			// Classic collision: the `httpx` on PATH is the Python httpx
-			// library's CLI, not ProjectDiscovery's. Our flags are correct for
-			// PD; the Python CLI rejects them. Say so clearly rather than let
-			// the cryptic error through.
+			// Collision classique : le `httpx` du PATH est le CLI de la
+			// bibliothèque Python httpx, pas celui de ProjectDiscovery. Nos
+			// flags (-status-code, -json...) sont corrects pour PD ; le CLI
+			// Python les rejette (« No such option '-s' »). On le dit en
+			// clair plutôt que de laisser l'erreur cryptique.
 			warn("the `httpx` on PATH looks like the Python httpx library, not ProjectDiscovery's. " +
 				"Install it with `go install github.com/projectdiscovery/httpx/cmd/httpx@latest` " +
 				"and make sure $(go env GOPATH)/bin comes before ~/.local/bin on your PATH.")
@@ -175,6 +176,7 @@ func (m *Module) probeHTTPX(ctx context.Context, hosts []string) ([]string, []st
 
 	var alive []string
 	var enriched []string
+	var count403, count429 int
 	for _, line := range strings.Split(result.Stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -188,6 +190,12 @@ func (m *Module) probeHTTPX(ctx context.Context, hosts []string) ([]string, []st
 		if host == "" {
 			continue
 		}
+		switch rec.StatusCode {
+		case 403:
+			count403++
+		case 429:
+			count429++
+		}
 		alive = append(alive, host)
 		enriched = append(enriched, fmt.Sprintf("%s [%d] server=%q title=%q", host, rec.StatusCode, rec.Webserver, rec.Title))
 		ips := append(append([]string{}, rec.A...), rec.AAAA...)
@@ -196,23 +204,46 @@ func (m *Module) probeHTTPX(ctx context.Context, hosts []string) ([]string, []st
 			CDN: rec.CDN, CDNName: rec.CDNName, CDNType: rec.CDNType, IPs: ips,
 		}
 	}
+
+	// Détection de blocage sur le premier contact large avec la surface
+	// vivante : httpx -json est bufferisé (tous les codes connus en fin de
+	// run), on évalue donc le LOT (AggregateAction) plutôt qu'au fil de l'eau.
+	// alive est le hub du DAG — l'interrompre serait contre-productif (tout
+	// l'aval en dépend) et l'abort global est le rôle du canari ; ici on se
+	// contente de réduire le débit partagé pour que M4/M6/M7/M9 démarrés
+	// ensuite frappent la target moins fort.
+	m.reactToBlocking(count403, count429)
+
 	return alive, enriched, tech
 }
 
-// runWhatweb writes its own file via --log-brief, then we re-read it to merge
-// into tech (best-effort: whatweb's "brief" format is free text, we keep the
-// raw line per host rather than parsing it finely). The merge into the shared
-// map is guarded by mu.
-func (m *Module) runWhatweb(ctx context.Context, aliveSubsPath, outputDir string, tech map[string]*techInfo, mu *sync.Mutex) {
+// reactToBlocking applique la réaction blocking_detection au bilan des codes
+// httpx : réduit le débit partagé (sauf en alert_only) pour protéger les
+// modules aval, et log la raison. Ne tue jamais le scan depuis alive (voir
+// probeHTTPX) ; un abort global relève du canari.
+func (m *Module) reactToBlocking(count403, count429 int) {
+	bd := m.cfg.BlockingDetection
+	action, reason := ratelimit.AggregateAction(count403, count429, bd.MaxConsecutive403, bd.MaxConsecutive429, bd.OnTrigger)
+	switch action {
+	case ratelimit.ActionAlertOnly:
+		warn("blocking likely: %s (alert only, not reducing rate)", reason)
+	case ratelimit.ActionAbort, ratelimit.ActionPauseAndReduce:
+		m.cfg.ReduceRPS(bd.ReduceFactor)
+		warn("blocking likely: %s — reduced downstream rate (factor now %.2f)", reason, m.cfg.RPSFactor())
+	}
+}
+
+// runWhatweb écrit son propre fichier via --log-brief (RECON.md), puis on le
+// relit pour fusionner dans tech (best-effort : le format "brief" de
+// whatweb est en texte libre, on garde la ligne brute par host plutôt que
+// de la parser finement).
+func (m *Module) runWhatweb(ctx context.Context, aliveSubsPath, outputDir string, tech map[string]*techInfo) {
 	logPath := filepath.Join(outputDir, "whatweb_results.txt")
 	args := []string{"-i", aliveSubsPath, "-a", "3", "-t", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name)), "--log-brief=" + logPath}
 	if _, err := m.run.Run(ctx, "whatweb", args, nil); err != nil {
 		warn("whatweb failed (continuing): %v", err)
 	}
-	parsed := parseWhatweb(readLines(logPath))
-	mu.Lock()
-	defer mu.Unlock()
-	for host, raw := range parsed {
+	for host, raw := range parseWhatweb(readLines(logPath)) {
 		t, ok := tech[host]
 		if !ok {
 			t = &techInfo{Host: host}
@@ -222,12 +253,12 @@ func (m *Module) runWhatweb(ctx context.Context, aliveSubsPath, outputDir string
 	}
 }
 
-// parseWhatweb associates each host with the most informative `whatweb
-// --log-brief` line. whatweb emits several per host (http/https, 301 then
-// 200, with/without trailing slash): we keep the longest, the one carrying
-// the most plugins (the final 200 rather than a 301 redirect). Each line is
-// "`<url> [<status>] Plugin[..], Plugin2[..], ...`", hence the host taken from
-// the first field.
+// parseWhatweb associe à chaque host la ligne `whatweb --log-brief` la plus
+// informative. whatweb en émet plusieurs par host (http/https, 301 puis 200,
+// avec/sans slash final) : on garde la plus longue, celle qui porte le plus
+// de plugins (le 200 final plutôt qu'un 301 de redirection). La ligne est au
+// format "`<url> [<status>] Plugin[..], Plugin2[..], ...`", d'où le host pris
+// sur le premier champ.
 func parseWhatweb(lines []string) map[string]string {
 	out := map[string]string{}
 	for _, line := range lines {
@@ -246,7 +277,7 @@ func parseWhatweb(lines []string) map[string]string {
 	return out
 }
 
-// webanalyzeResult models `webanalyze -output json` (one object per host).
+// webanalyzeResult modélise `webanalyze -output json` (un objet par host).
 type webanalyzeResult struct {
 	Hostname string `json:"hostname"`
 	Matches  []struct {
@@ -254,12 +285,12 @@ type webanalyzeResult struct {
 	} `json:"matches"`
 }
 
-func (m *Module) runWebanalyze(ctx context.Context, aliveSubsPath, outputDir string, tech map[string]*techInfo, mu *sync.Mutex) {
+func (m *Module) runWebanalyze(ctx context.Context, aliveSubsPath, outputDir string, tech map[string]*techInfo) {
 	args := []string{"-hosts", aliveSubsPath, "-output", "json"}
-	// By default webanalyze looks for technologies.json in the CWD, which makes
-	// the binary non-portable. If tool_paths.webanalyze_apps is set (absolute
-	// path, resolved by config), pass it via -apps so it no longer depends on
-	// the launch directory.
+	// Par défaut webanalyze cherche technologies.json dans le CWD, ce qui rend
+	// le binaire non portable. Si tool_paths.webanalyze_apps est renseigné
+	// (chemin absolu, résolu par config), on le passe via -apps pour ne plus
+	// dépendre du répertoire de lancement.
 	if apps, ok := m.cfg.ToolPath("webanalyze_apps"); ok {
 		args = append(args, "-apps", apps)
 	}
@@ -273,10 +304,7 @@ func (m *Module) runWebanalyze(ctx context.Context, aliveSubsPath, outputDir str
 		warn("writing webanalyze_results.json (continuing): %v", err)
 	}
 
-	parsed := parseWebanalyze(result.Stdout)
-	mu.Lock()
-	defer mu.Unlock()
-	for _, rec := range parsed {
+	for _, rec := range parseWebanalyze(result.Stdout) {
 		host := hostOf(rec.Hostname)
 		if host == "" {
 			continue
@@ -292,10 +320,11 @@ func (m *Module) runWebanalyze(ctx context.Context, aliveSubsPath, outputDir str
 	}
 }
 
-// parseWebanalyze reads the output of `webanalyze -output json`, which is
-// JSONL (one object per host per line), preceded by a banner (`:: webanalyze
-// …`): definitely NOT a global JSON array. We parse line by line and ignore
-// any line that is not a JSON object (banner, blank lines), as for httpx.
+// parseWebanalyze lit la sortie de `webanalyze -output json`, qui est du
+// JSONL (un objet par host et par ligne), précédé d'une bannière
+// (`:: webanalyze …`) : surtout PAS un tableau JSON global. On parse donc
+// ligne par ligne et on ignore toute ligne qui n'est pas un objet JSON
+// (bannière, lignes vides), comme pour httpx.
 func parseWebanalyze(stdout string) []webanalyzeResult {
 	var out []webanalyzeResult
 	for _, line := range strings.Split(stdout, "\n") {
@@ -323,9 +352,9 @@ func (m *Module) runGowitness(ctx context.Context, aliveSubsPath, screenshotsDir
 	}
 }
 
-// hostOf returns the first non-empty candidate, without scheme/port/trailing
-// slash, to normalize the keys used across httpx/whatweb/webanalyze (which do
-// not necessarily output the same format for a given host).
+// hostOf renvoie le premier candidat non vide de raw, sans schéma/port/slash
+// final, pour normaliser les clés utilisées à travers httpx/whatweb/webanalyze
+// (qui n'ont pas forcément le même format de sortie pour un même host).
 func hostOf(candidates ...string) string {
 	for _, raw := range candidates {
 		raw = strings.TrimSpace(raw)

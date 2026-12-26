@@ -1,14 +1,14 @@
-// Package originip implements origin-IP discovery. Three independent sources
-// run in parallel: favUp (favicon-hash lookup via Shodan, one call per host),
-// originiphunter (on the domain), and analyticsrelationships (on a host
-// list). favUp is a Python script (no pip package with a stable binary), see
-// config.ToolPath("favup").
+// Package originip implémente M4 (origin_ip_discovery), voir RECON.md.
+// Trois sources indépendantes tournent en parallèle : favUp (hash de
+// favicon via Shodan, un appel par host), originiphunter (sur le domaine),
+// analyticsrelationships (sur une liste de hosts). favUp est un script
+// Python (pas de paquet pip avec binaire stable), voir config.ToolPath("favup").
 //
-// CDN targeting: unmasking an origin only makes sense for a host behind a
-// CDN/WAF (otherwise its public IP already IS the origin). This module reads
-// tech_stack.json (output of alive, field `cdn`) and restricts favUp/
-// analyticsrelationships to the `cdn:true` hosts. If tech_stack.json is
-// missing (alive not run, old run), it falls back to all alive hosts.
+// Ciblage CDN : démasquer une origine n'a de sens que pour un host planqué
+// derrière un CDN/WAF (sinon son IP publique EST déjà l'origine). M4 lit donc
+// tech_stack.json (sortie M5, champ `cdn`) et restreint favUp/
+// analyticsrelationships aux hosts `cdn:true`. Si tech_stack.json est absent
+// (M5 pas passé, vieux run), fallback sur tous les hosts vivants.
 package originip
 
 import (
@@ -24,9 +24,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "originip"
@@ -44,7 +44,7 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: operates on alive_subs.txt, the output of alive.
+// DependsOn : opère sur alive_subs.txt, la sortie de M5.
 func (m *Module) DependsOn() []string { return []string{"alive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -54,9 +54,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, modules.NoInput(fmt.Sprintf("originip: %s is empty or missing (run alive first)", aliveSubsPath))
 	}
 
-	// Target the hosts behind a CDN/WAF (tech_stack.json from alive): a host
-	// with no CDN has no hidden origin to find. Fall back to all alive hosts
-	// if tech_stack.json is unavailable.
+	// Cible les hosts derrière un CDN/WAF (tech_stack.json de M5) : un host
+	// sans CDN n'a pas d'origine cachée à chercher. Fallback sur tous les
+	// hosts vivants si tech_stack.json est indisponible.
 	targetHosts := hosts
 	if cdnSet, ok := cdnFrontedHosts(in.OutputDir); ok {
 		filtered := make([]string, 0, len(hosts))
@@ -66,9 +66,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 			}
 		}
 		targetHosts = filtered
-		warn("tech_stack.json: %d/%d hosts behind a CDN/WAF, origin hunting targeted at those", len(filtered), len(hosts))
+		warn("tech_stack.json: %d/%d hosts derrière un CDN/WAF, origin hunting ciblé sur ceux-là", len(filtered), len(hosts))
 	} else {
-		warn("tech_stack.json unavailable, origin hunting over all alive hosts (fallback)")
+		warn("tech_stack.json indisponible, origin hunting sur tous les hosts vivants (fallback)")
 	}
 
 	found := make(map[string]struct{})
@@ -99,9 +99,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return nil
 	})
 	g.Go(func() error {
-		// `go install` of AnalyticsRelationships produces a binary that keeps
-		// the repo's casing; some forks/renames lowercase it. Take whichever
-		// variant is present on PATH.
+		// go install github.com/Josue87/AnalyticsRelationships produit un
+		// binaire qui garde la casse du dépôt ; certains forks/renommages le
+		// mettent en minuscules. On prend la variante présente sur le PATH.
 		if len(targetHosts) == 0 {
 			return nil
 		}
@@ -138,18 +138,19 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// runFavUp runs `python3 favUp.py --web https://{host} -sc` per alive host,
-// bounded by ThreadsFor(Name). Without tool_paths.favup configured or without
-// api_keys.shodan_api_key, favUp is inert: warn once and skip, rather than
-// failing host by host.
+// runFavUp lance `python3 favUp.py --web https://{host} -sc` par host vivant,
+// borné par ThreadsFor(Name). Sans `tool_paths.favup` configuré ou sans
+// `api_keys.shodan_api_key`, favUp est inopérant (dépendance externe
+// documentée dans RECON.md) : on warn une fois et on saute, plutôt que
+// d'échouer host par host.
 func (m *Module) runFavUp(ctx context.Context, hosts []string, collect func(string)) {
 	scriptPath, ok := m.cfg.ToolPath("favup")
 	if !ok {
-		warn("tool_paths.favup not configured, skipping favUp")
+		warn("tool_paths.favup not configured, skipping favUp (see RECON.md M4)")
 		return
 	}
 	if m.cfg.APIKeys.ShodanAPIKey == "" {
-		warn("api_keys.shodan_api_key not set, skipping favUp")
+		warn("api_keys.shodan_api_key not set, skipping favUp (no degraded fallback, see RECON.md M4)")
 		return
 	}
 	env := []string{"SHODAN_API_KEY=" + m.cfg.APIKeys.ShodanAPIKey}
@@ -184,10 +185,9 @@ func (m *Module) runFavUp(ctx context.Context, hosts []string, collect func(stri
 	g.Wait()
 }
 
-// cdnFrontedHosts reads tech_stack.json (output of alive, an array of techInfo)
-// and returns the set of hosts marked cdn:true (lowercased), plus a bool
-// saying whether the file could be read and parsed. ok=false => caller falls
-// back.
+// cdnFrontedHosts lit tech_stack.json (sortie M5, tableau de techInfo) et
+// renvoie l'ensemble des hosts marqués cdn:true (en minuscules), plus un bool
+// disant si le fichier a pu être lu et parsé. ok=false => fallback appelant.
 func cdnFrontedHosts(outputDir string) (map[string]bool, bool) {
 	data, err := os.ReadFile(filepath.Join(outputDir, "tech_stack.json"))
 	if err != nil {

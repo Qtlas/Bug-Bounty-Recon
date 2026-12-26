@@ -9,13 +9,13 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Qtlas/BugBounty-recon/internal/pipeline"
+	"reconmcp/internal/pipeline"
 )
 
-// connect wires a recon-mcp server and a client over an in-memory transport
-// and returns the client session. NewServer panics if a tool input/output
-// schema cannot be inferred, so this test also covers the validity of all
-// schemas.
+// connect monte un serveur recon-mcp et un client reliés par un transport
+// en mémoire, et renvoie la session client. NewServer panique si un schéma
+// d'entrée/sortie de tool ne peut pas être inféré : ce test couvre donc
+// aussi la validité de tous les schémas.
 func connect(t *testing.T) *sdk.ClientSession {
 	t.Helper()
 	srv := NewServer("test")
@@ -44,7 +44,7 @@ func TestListTools(t *testing.T) {
 	for _, tool := range res.Tools {
 		got[tool.Name] = true
 	}
-	// One tool per wired module + scan/status/report.
+	// Un tool par module câblé + scan/status/report.
 	wantCount := len(pipeline.Names()) + 3
 	if len(res.Tools) != wantCount {
 		t.Errorf("got %d tools, want %d", len(res.Tools), wantCount)
@@ -56,7 +56,7 @@ func TestListTools(t *testing.T) {
 	}
 }
 
-// writeConfig writes a minimal config pointing at a temporary output_dir.
+// writeConfig écrit une config minimale pointant vers un output_dir temporaire.
 func writeConfig(t *testing.T) (cfgPath, outDir string) {
 	t.Helper()
 	outDir = t.TempDir()
@@ -137,8 +137,8 @@ func TestModuleTool_BadConfigIsError(t *testing.T) {
 		Name:      "recon_passive",
 		Arguments: map[string]any{"config": "/nonexistent/recon.config.yaml"},
 	})
-	// A missing config is a tool-level error (IsError result), not a transport
-	// error.
+	// Une config introuvable est une erreur de tool (résultat IsError), pas
+	// une erreur de transport.
 	if err != nil {
 		t.Fatalf("transport error (expected tool-level error instead): %v", err)
 	}
@@ -147,8 +147,8 @@ func TestModuleTool_BadConfigIsError(t *testing.T) {
 	}
 }
 
-// remarshal converts the StructuredContent (decoded as any/map) back into a
-// typed struct, via a JSON round-trip.
+// remarshal reconvertit le StructuredContent (any décodé en map) vers une
+// struct typée, via un aller-retour JSON.
 func remarshal(t *testing.T, v any, dst any) {
 	t.Helper()
 	data, err := json.Marshal(v)

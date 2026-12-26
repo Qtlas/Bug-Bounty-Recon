@@ -1,8 +1,8 @@
-// Package urldiscovery implements URL and endpoint discovery. Four
-// independent sources (waybackurls, waymore, gau, katana) run in parallel
-// over alive_subs.txt, merged into all_urls.txt, then categorized by regex
-// (JS, API, admin, sensitive...) to feed the downstream modules without them
-// redoing this sorting.
+// Package urldiscovery implémente M7 (url_endpoint_discovery), voir
+// RECON.md. Quatre sources indépendantes (waybackurls, waymore, gau,
+// katana) tournent en parallèle sur alive_subs.txt, fusionnées dans
+// all_urls.txt, puis catégorisées par regex (JS, API, admin, sensible...)
+// pour alimenter M8/M9/MB sans qu'ils aient à refaire ce tri.
 package urldiscovery
 
 import (
@@ -16,9 +16,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "urldiscovery"
@@ -34,7 +35,7 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes alive_subs.txt, the output of alive.
+// DependsOn : consomme alive_subs.txt, la sortie de M5.
 func (m *Module) DependsOn() []string { return []string{"alive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -46,20 +47,31 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	stdin := strings.Join(hosts, "\n")
 
 	type source struct {
-		name string
-		fn   func() []string
+		name    string
+		outFile string
+		fn      func() []string
 	}
+	// waymore agrège déjà wayback + gau + otx + commoncrawl : c'est la source
+	// par défaut, suffisante dans la plupart des cas. Les trois autres
+	// (waybackurls/gau/katana) se recoupent largement avec elle et ajoutent du
+	// bruit + des 429 pour peu de gain → derrière modules.extra_url_sources.
 	sources := []source{
-		{"waybackurls", func() []string { return m.runToolLines(ctx, "waybackurls", nil, stdin) }},
-		{"waymore", func() []string { return m.runWaymore(ctx, aliveSubsPath, in.OutputDir) }},
-		{"gau", func() []string {
-			return m.runToolLines(ctx, "gau", []string{"--threads", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}, stdin)
-		}},
-		{"katana", func() []string {
-			return m.runToolLines(ctx, "katana", []string{
-				"-u", aliveSubsPath, "-jc", "-kf", "all", "-d", "5", "-headless", "-fx", "-aff", "-fs", "rdn", "-f", "url", "-silent",
-			}, "")
-		}},
+		{"waymore", "urls_waymore.txt", func() []string { return m.runWaymore(ctx, aliveSubsPath, in.OutputDir) }},
+	}
+	if m.cfg.Modules.ExtraURLSources {
+		sources = append(sources,
+			source{"waybackurls", "urls_wayback.txt", func() []string { return m.runToolLines(ctx, "waybackurls", nil, stdin) }},
+			source{"gau", "urls_gau.txt", func() []string {
+				return m.runToolLines(ctx, "gau", []string{"--threads", fmt.Sprintf("%d", m.cfg.ThreadsFor(Name))}, stdin)
+			}},
+			source{"katana", "urls_katana.txt", func() []string {
+				katanaArgs := []string{
+					"-u", aliveSubsPath, "-jc", "-kf", "all", "-d", "5", "-headless", "-fx", "-aff", "-fs", "rdn", "-f", "url", "-silent",
+				}
+				katanaArgs = append(katanaArgs, ratelimit.ToolRateArgs("katana", m.cfg.RPSFor(Name))...)
+				return m.runToolLines(ctx, "katana", katanaArgs, "")
+			}},
+		)
 	}
 
 	results := make([][]string, len(sources))
@@ -73,14 +85,18 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}
 	g.Wait()
 
-	// Individual outputs kept, useful to compare source by source if one is
-	// noisy.
-	names := []string{"urls_wayback.txt", "urls_waymore.txt", "urls_gau.txt", "urls_katana.txt"}
+	// Sorties individuelles conservées, utile pour comparer source par source
+	// si une remonte du bruit.
 	found := make(map[string]struct{})
+	counts := make(map[string]int, len(sources))
 	for i, lines := range results {
-		if err := writeLines(filepath.Join(in.OutputDir, names[i]), lines); err != nil {
-			warn("writing %s (continuing): %v", names[i], err)
+		// waymore écrit lui-même son fichier (-oU) ; ne pas le réécrire.
+		if sources[i].name != "waymore" {
+			if err := writeLines(filepath.Join(in.OutputDir, sources[i].outFile), lines); err != nil {
+				warn("writing %s (continuing): %v", sources[i].outFile, err)
+			}
 		}
+		counts[sources[i].name] = len(lines)
 		for _, l := range lines {
 			found[l] = struct{}{}
 		}
@@ -110,9 +126,14 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		files[cat] = path
 	}
 
+	// Détail par source, dans l'ordre d'exécution (waymore d'abord).
+	var parts []string
+	for _, src := range sources {
+		parts = append(parts, fmt.Sprintf("%s=%d", src.name, counts[src.name]))
+	}
 	return modules.Output{
 		Files:   files,
-		Summary: fmt.Sprintf("%d unique URLs (wayback=%d waymore=%d gau=%d katana=%d)", len(allURLs), len(results[0]), len(results[1]), len(results[2]), len(results[3])),
+		Summary: fmt.Sprintf("%d unique URLs (%s)", len(allURLs), strings.Join(parts, " ")),
 		Count:   len(allURLs),
 	}, nil
 }
@@ -132,7 +153,7 @@ func (m *Module) runToolLines(ctx context.Context, bin string, args []string, st
 	return splitNonEmpty(result.Stdout)
 }
 
-// runWaymore writes its result via -oU, not to stdout.
+// runWaymore écrit son résultat via -oU (RECON.md), pas sur stdout.
 func (m *Module) runWaymore(ctx context.Context, aliveSubsPath, outputDir string) []string {
 	outPath := filepath.Join(outputDir, "urls_waymore.txt")
 	args := []string{"-i", aliveSubsPath, "-mode", "U", "-l", "1000", "-from", "2021", "-oU", outPath}
@@ -143,9 +164,11 @@ func (m *Module) runWaymore(ctx context.Context, aliveSubsPath, outputDir string
 	return readLines(outPath)
 }
 
-// categoryRules: a URL may match several categories (an /api/upload endpoint
-// is both "api" and "upload"), deliberately non-exclusive. Simple regex
-// heuristics, to refine if too noisy on a real target.
+// categoryRules : une URL peut matcher plusieurs catégories (ex. un
+// endpoint /api/upload est à la fois "api" et "upload"), volontairement non
+// exclusif. Heuristiques regex simples, à affiner si trop de bruit sur une
+// vraie target (voir STATE.md pour le processus de validation par run réel
+// déjà suivi sur M1..M3).
 var categoryRules = map[string]*regexp.Regexp{
 	"js_urls":          regexp.MustCompile(`(?i)\.js(\?|$)`),
 	"api_urls":         regexp.MustCompile(`(?i)/(api|graphql|v[0-9]+)(/|$|\?)`),

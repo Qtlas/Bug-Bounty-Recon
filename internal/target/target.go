@@ -1,22 +1,25 @@
-// Package target serializes the content of a recon (as opposed to its
-// execution, covered by internal/state) into three files under
-// targets/<name>/: recon.json (machine snapshot), functionality_map.json
-// (functional map derived from the liveness and URL-discovery modules) and
-// findings.md (human summary).
+// Package target sérialise le contenu d'une recon (par opposition à son
+// exécution, couverte par internal/state) vers les trois fichiers de
+// targets/<nom>/ annoncés dans RECON.md : recon.json (snapshot machine),
+// functionality_map.json (carte fonctionnelle dérivée de M5/M7) et
+// findings.md (résumé humain).
 //
-// Rather than requiring a rich typed struct from every module (modules.Output
-// is deliberately thin: Files/Summary/Count), target is built from three
-// already-available sources — the scope from config.Config, the entries of
-// state.State (status + summary + logical Files map per module) and the
-// output files referenced by that map, read generically (line counts,
-// samples, tech_stack pass-through). No filename is hardcoded here: target
-// only knows stable logical keys (all_subs, alive_subs, js_urls...), the ones
-// modules already put in Output.Files. A module that renames its output file
-// does not affect target as long as the logical key is unchanged.
+// Décision actée (résout la "décision ouverte" de RECON.md sur le schéma
+// JSON) : plutôt que d'exiger de chaque module une struct typée riche
+// (modules.Output est volontairement mince : Files/Summary/Count), target
+// se construit à partir de trois sources déjà disponibles — le scope de
+// config.Config, les entrées de state.State (statut + résumé + map Files
+// logique de chaque module) et les fichiers de sortie référencés par cette
+// map, lus génériquement (comptage de lignes, échantillon, pass-through du
+// tech_stack). Aucun nom de fichier n'est codé en dur ici : target ne
+// connaît que des clés logiques stables (all_subs, alive_subs, js_urls...),
+// celles que les modules posent déjà dans Output.Files. Un module qui
+// renomme son fichier de sortie n'impacte pas target tant que la clé
+// logique ne change pas.
 //
-// Warn-and-continue: a referenced but absent/unreadable file is not an error
-// (Lines = -1, empty sample), consistent with the rest of the pipeline where
-// a partially scanned target is the normal state.
+// Warn-and-continue : un fichier référencé mais absent/illisible n'est pas
+// une erreur (Lines = -1, échantillon vide), cohérent avec le reste du
+// pipeline où une target partiellement scannée est l'état normal.
 package target
 
 import (
@@ -29,25 +32,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/state"
+	"reconmcp/internal/config"
+	"reconmcp/internal/state"
 )
 
-// Names of the files produced in output_dir (= targets/<name>/).
+// Noms des fichiers produits dans output_dir (= targets/<nom>/).
 const (
 	ReconFile            = "recon.json"
 	FunctionalityMapFile = "functionality_map.json"
 	FindingsFile         = "findings.md"
 )
 
-// sampleSize bounds the number of sample lines kept per file in
-// functionality_map.json: enough to judge the content, not enough to copy
-// thousands of URLs (same principle as the MCP summaries).
+// sampleSize borne le nombre de lignes d'exemple conservées par fichier
+// dans functionality_map.json : assez pour juger du contenu, pas de quoi
+// recopier des milliers d'URLs (même principe que les résumés MCP).
 const sampleSize = 10
 
-// Logical keys (Output.Files) used to derive the asset counters of
-// recon.json. Documented in one place: if a module adds a relevant output,
-// extend this.
+// Clés logiques (Output.Files) utilisées pour dériver les compteurs d'actifs
+// de recon.json. Documentées ici en un seul endroit : si un module ajoute
+// une sortie pertinente, l'étendre ici.
 var assetKeys = struct {
 	subdomains, aliveHosts, urls, vhosts, originIPs, takeover string
 }{
@@ -59,30 +62,30 @@ var assetKeys = struct {
 	takeover:   "takeover_candidates",
 }
 
-// urlCategoryKeys are the logical keys of the categorized URL files produced
-// by the URL-discovery module, carried over as-is into
-// functionality_map.json. Fixed order for deterministic output.
+// urlCategoryKeys sont les clés logiques des fichiers d'URLs catégorisées
+// posés par M7 (urldiscovery), reprises telles quelles dans
+// functionality_map.json. Ordre fixé pour une sortie déterministe.
 var urlCategoryKeys = []string{
 	"js_urls", "api_urls", "admin_urls", "auth_urls", "upload_urls",
 	"sensitive_urls", "idor_candidates", "redirect_urls", "cloud_creds_urls",
 }
 
-// FileData is the in-memory view of an output file referenced by a module.
-// Produced by a reader (injected, so the builders stay testable without
-// disk).
+// FileData est la vue en mémoire d'un fichier de sortie référencé par un
+// module. Produite par un reader (injecté, pour que les builders restent
+// testables sans disque).
 type FileData struct {
-	Lines  int      // number of non-empty lines; -1 if absent/unreadable
-	Sample []string // up to sampleSize first non-empty lines
-	Raw    []byte   // raw content (used for the tech_stack pass-through)
-	Err    error    // non-nil if the file could not be read
+	Lines  int      // nombre de lignes non vides ; -1 si absent/illisible
+	Sample []string // jusqu'à sampleSize premières lignes non vides
+	Raw    []byte   // contenu brut (utilisé pour le pass-through tech_stack)
+	Err    error    // non nil si le fichier n'a pas pu être lu
 }
 
-// Reader reads an output file. diskReader is the real implementation; tests
-// inject a fake one.
+// Reader lit un fichier de sortie. diskReader est l'implémentation réelle ;
+// les tests en injectent une fausse.
 type Reader func(path string) FileData
 
-// diskReader reads a file from disk. A missing file is not a fatal error:
-// Lines = -1, the rest empty.
+// diskReader lit un fichier sur disque. Un fichier absent n'est pas une
+// erreur fatale : Lines = -1, le reste vide.
 func diskReader(path string) FileData {
 	f, err := os.Open(path)
 	if err != nil {
@@ -122,7 +125,7 @@ type ReconReport struct {
 
 type ModuleReport struct {
 	ID         string       `json:"id"`     // "M1", "M3", "MB"...
-	Module     string       `json:"module"` // technical name (passive, infra...)
+	Module     string       `json:"module"` // nom technique (passive, infra...)
 	Status     string       `json:"status"` // done|failed|running|interrupted|pending
 	Summary    string       `json:"summary,omitempty"`
 	Error      string       `json:"error,omitempty"`
@@ -132,14 +135,14 @@ type ModuleReport struct {
 }
 
 type FileReport struct {
-	Name  string `json:"name"` // logical key
+	Name  string `json:"name"` // clé logique
 	Path  string `json:"path"`
-	Lines int    `json:"lines"` // -1 if absent/unreadable
+	Lines int    `json:"lines"` // -1 si absent/illisible
 }
 
-// Assets aggregates cross-cutting asset counters, derived from the logical
-// keys in assetKeys. A counter stays 0 if the corresponding module has not
-// (yet) run.
+// Assets agrège les compteurs d'actifs transverses, dérivés des clés
+// logiques d'assetKeys. Un compteur reste à 0 si le module correspondant
+// n'a pas (encore) tourné.
 type Assets struct {
 	Subdomains         int `json:"subdomains"`
 	AliveHosts         int `json:"alive_hosts"`
@@ -149,12 +152,13 @@ type Assets struct {
 	TakeoverCandidates int `json:"takeover_candidates"`
 }
 
-// statusPending is the synthetic status of a roadmap module with no entry in
-// state.json (never run for this target).
+// statusPending est le statut synthétique d'un module de la Roadmap qui n'a
+// aucune entrée dans state.json (jamais lancé pour cette target).
 const statusPending = "pending"
 
-// BuildReport builds the recon.json snapshot. Deterministic for a given state
-// and reader (modules in state.Roadmap order), so testable without disk.
+// BuildReport construit le snapshot recon.json. Déterministe pour un state
+// et un reader donnés (modules dans l'ordre de state.Roadmap), donc testable
+// sans disque.
 func BuildReport(cfg *config.Config, st *state.State, read Reader) ReconReport {
 	rep := ReconReport{
 		Target:      cfg.Scope.Domain,
@@ -162,8 +166,8 @@ func BuildReport(cfg *config.Config, st *state.State, read Reader) ReconReport {
 		GeneratedAt: time.Now().UTC(),
 	}
 
-	// lineCache ensures each file is read once, whether it serves a
-	// ModuleReport or an Assets counter.
+	// lines cache les comptages pour ne lire chaque fichier qu'une fois,
+	// qu'il serve à un ModuleReport ou à un compteur d'Assets.
 	lineCache := map[string]int{}
 	countOf := func(path string) int {
 		if n, ok := lineCache[path]; ok {
@@ -174,7 +178,7 @@ func BuildReport(cfg *config.Config, st *state.State, read Reader) ReconReport {
 		return n
 	}
 
-	// assetPaths collects, per logical asset key, the path seen in the state.
+	// assetPaths collecte, par clé logique d'asset, le chemin vu dans l'état.
 	assetPaths := map[string]string{}
 
 	for _, rm := range state.Roadmap {
@@ -234,16 +238,16 @@ type URLCategory struct {
 	Sample []string `json:"sample,omitempty"`
 }
 
-// BuildFunctionalityMap derives the functional map from the liveness module
-// (tech_stack, alive_subs) and the URL-discovery module (categorized URLs).
-// Logical keys absent from the state (modules not run) are simply omitted.
+// BuildFunctionalityMap dérive la carte fonctionnelle de M5 (tech_stack,
+// alive_subs) et M7 (URLs catégorisées). Les clés logiques absentes de
+// l'état (modules pas lancés) sont simplement omises.
 func BuildFunctionalityMap(cfg *config.Config, st *state.State, read Reader) FunctionalityMap {
 	fm := FunctionalityMap{
 		Target:      cfg.Scope.Domain,
 		GeneratedAt: time.Now().UTC(),
 	}
 
-	// Paths per logical key, across all modules.
+	// Chemins par clé logique, tous modules confondus.
 	paths := map[string]string{}
 	for _, e := range st.Entries {
 		for name, p := range e.Files {
@@ -278,30 +282,30 @@ func BuildFunctionalityMap(cfg *config.Config, st *state.State, read Reader) Fun
 
 // --- findings.md ------------------------------------------------------------
 
-// RenderFindings produces the human summary. Pure (reads nothing): it only
-// formats an already-built ReconReport and FunctionalityMap.
+// RenderFindings produit le résumé humain. Pur (ne lit rien) : il ne fait
+// que mettre en forme un ReconReport et une FunctionalityMap déjà construits.
 func RenderFindings(rep ReconReport, fm FunctionalityMap) string {
 	var b strings.Builder
 	title := rep.Target
 	if title == "" {
-		title = "(no domain set)"
+		title = "(domaine non défini)"
 	}
 	fmt.Fprintf(&b, "# Findings — %s\n\n", title)
 	if rep.OrgName != "" {
-		fmt.Fprintf(&b, "**Organization:** %s\n\n", rep.OrgName)
+		fmt.Fprintf(&b, "**Organisation :** %s\n\n", rep.OrgName)
 	}
-	fmt.Fprintf(&b, "_Generated on %s (UTC)._\n\n", rep.GeneratedAt.Format("2006-01-02 15:04"))
+	fmt.Fprintf(&b, "_Généré le %s (UTC)._\n\n", rep.GeneratedAt.Format("2006-01-02 15:04"))
 
-	b.WriteString("## Assets\n\n")
-	fmt.Fprintf(&b, "- Subdomains: **%d**\n", rep.Assets.Subdomains)
-	fmt.Fprintf(&b, "- Alive hosts: **%d**\n", rep.Assets.AliveHosts)
-	fmt.Fprintf(&b, "- URLs discovered: **%d**\n", rep.Assets.URLs)
-	fmt.Fprintf(&b, "- Vhosts: **%d**\n", rep.Assets.Vhosts)
-	fmt.Fprintf(&b, "- Origin IP candidates: **%d**\n", rep.Assets.OriginIPCandidates)
-	fmt.Fprintf(&b, "- Takeover candidates: **%d**\n\n", rep.Assets.TakeoverCandidates)
+	b.WriteString("## Actifs\n\n")
+	fmt.Fprintf(&b, "- Sous-domaines : **%d**\n", rep.Assets.Subdomains)
+	fmt.Fprintf(&b, "- Hosts vivants : **%d**\n", rep.Assets.AliveHosts)
+	fmt.Fprintf(&b, "- URLs découvertes : **%d**\n", rep.Assets.URLs)
+	fmt.Fprintf(&b, "- Vhosts : **%d**\n", rep.Assets.Vhosts)
+	fmt.Fprintf(&b, "- Candidats origin IP : **%d**\n", rep.Assets.OriginIPCandidates)
+	fmt.Fprintf(&b, "- Candidats takeover : **%d**\n\n", rep.Assets.TakeoverCandidates)
 
 	b.WriteString("## Modules\n\n")
-	b.WriteString("| Module | Status | Summary |\n|---|---|---|\n")
+	b.WriteString("| Module | Statut | Résumé |\n|---|---|---|\n")
 	for _, m := range rep.Modules {
 		summary := m.Summary
 		if m.Status == "failed" && m.Error != "" {
@@ -311,7 +315,7 @@ func RenderFindings(rep ReconReport, fm FunctionalityMap) string {
 	}
 	b.WriteString("\n")
 
-	// Signals to review first: the sensitive URL categories.
+	// Signaux à revoir en priorité : les catégories d'URLs sensibles.
 	highlights := []string{"sensitive_urls", "cloud_creds_urls", "admin_urls", "idor_candidates"}
 	var shown bool
 	for _, key := range highlights {
@@ -320,7 +324,7 @@ func RenderFindings(rep ReconReport, fm FunctionalityMap) string {
 			continue
 		}
 		if !shown {
-			b.WriteString("## Review first (URLs)\n\n")
+			b.WriteString("## À revoir en priorité (URLs)\n\n")
 			shown = true
 		}
 		fmt.Fprintf(&b, "### %s (%d)\n\n", key, cat.Count)
@@ -332,29 +336,29 @@ func RenderFindings(rep ReconReport, fm FunctionalityMap) string {
 	return b.String()
 }
 
-// Artifacts lists the paths of the files written by Write.
+// Artifacts liste les chemins des fichiers écrits par Write.
 type Artifacts struct {
 	Recon            string
 	FunctionalityMap string
 	Findings         string
 }
 
-// Build constructs the report and functional map from disk (real reader),
-// without writing anything. Useful to expose counters/statuses (e.g. MCP
-// handlers recon_status / recon_report) without re-reading files or
-// duplicating the aggregation logic.
+// Build construit le rapport et la carte fonctionnelle depuis le disque
+// (reader réel), sans rien écrire. Utile pour exposer les compteurs/statuts
+// (ex. handlers MCP recon_status / recon_report) sans relire les fichiers
+// soi-même ni dupliquer la logique d'agrégation.
 func Build(cfg *config.Config, st *state.State) (ReconReport, FunctionalityMap) {
 	return BuildReport(cfg, st, diskReader), BuildFunctionalityMap(cfg, st, diskReader)
 }
 
-// Write builds the three artifacts and writes them into cfg.OutputDir. Uses
-// the real disk reader. Call once a recon (or part of one) is done; it uses
-// whatever state.json contains at that moment.
+// Write construit les trois artefacts et les écrit dans cfg.OutputDir.
+// Utilise le reader disque réel. À appeler une fois la recon (ou une partie)
+// terminée ; se contente de ce que state.json contient à cet instant.
 func Write(cfg *config.Config, st *state.State) (Artifacts, error) {
 	return write(cfg, st, diskReader)
 }
 
-// write isolates reader injection for tests.
+// write isole l'injection du reader pour les tests.
 func write(cfg *config.Config, st *state.State, read Reader) (Artifacts, error) {
 	dir := cfg.OutputDir
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -408,8 +412,8 @@ func ensureMap(m map[string]URLCategory) map[string]URLCategory {
 	return m
 }
 
-// mdCell neutralizes pipes and newlines so they do not break a Markdown table
-// cell.
+// mdCell neutralise les pipes et retours à la ligne pour ne pas casser une
+// cellule de tableau Markdown.
 func mdCell(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "|", "\\|")

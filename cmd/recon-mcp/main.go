@@ -1,7 +1,8 @@
-// recon-mcp is the MCP server (stdio transport) that exposes the recon
-// modules as tools. It holds no business logic: everything lives in internal/
-// (shared with recon-cli); this binary only wires internal/mcp onto a stdio
-// transport and runs until stdin closes or SIGINT/SIGTERM.
+// recon-mcp est le serveur MCP (transport stdio) qui expose les modules de
+// recon comme tools. Il ne contient aucune logique métier : tout est dans
+// internal/ (partagé à 100% avec recon-cli), ce binaire ne fait que brancher
+// internal/mcp sur un transport stdio et le laisser tourner jusqu'à
+// fermeture de stdin ou SIGINT/SIGTERM.
 package main
 
 import (
@@ -13,11 +14,11 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	reconmcp "github.com/Qtlas/BugBounty-recon/internal/mcp"
+	reconmcp "reconmcp/internal/mcp"
 )
 
-// version of the server, announced to the MCP client. Overridable at build
-// time via -ldflags "-X main.version=...".
+// version du serveur, annoncée au client MCP. Surchargée au build via
+// -ldflags "-X main.version=...".
 var version = "0.1.0"
 
 func main() {

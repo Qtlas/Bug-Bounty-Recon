@@ -1,6 +1,7 @@
-// Package takeover implements the subdomain-takeover check. Two independent
-// branches run in parallel: subzy (direct takeover detection) and dnsx -cname
-// (raw CNAMEs, for manual investigation of cases subzy does not yet know).
+// Package takeover implémente M13 (subdomain_takeover_check), voir
+// RECON.md. Deux branches indépendantes en parallèle : subzy (détection
+// directe de takeover) et dnsx -cname (les CNAME bruts, pour investigation
+// manuelle des cas que subzy ne connaît pas encore).
 package takeover
 
 import (
@@ -12,9 +13,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "takeover"
@@ -30,7 +32,7 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes all_subs.txt, the output of merge_and_resolve.
+// DependsOn : consomme all_subs.txt, la sortie de merge_and_resolve.
 func (m *Module) DependsOn() []string { return []string{"merge_resolve"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -80,6 +82,7 @@ func (m *Module) runSubzy(ctx context.Context, allSubsPath, outPath string) int 
 
 func (m *Module) runDnsxCname(ctx context.Context, allSubsPath, outPath string) int {
 	args := []string{"-retry", "3", "-cname", "-l", allSubsPath, "-resp", "-silent"}
+	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.RPSFor(Name))...)
 	result, err := m.run.Run(ctx, "dnsx", args, nil)
 	if err != nil {
 		warn("dnsx -cname failed (continuing): %v", err)
