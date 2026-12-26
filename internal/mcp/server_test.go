@@ -44,12 +44,12 @@ func TestListTools(t *testing.T) {
 	for _, tool := range res.Tools {
 		got[tool.Name] = true
 	}
-	// Un tool par module câblé + scan/quit/status/report.
-	wantCount := len(pipeline.Names()) + 4
+	// Un tool par module câblé + scan/status/report.
+	wantCount := len(pipeline.Names()) + 3
 	if len(res.Tools) != wantCount {
 		t.Errorf("got %d tools, want %d", len(res.Tools), wantCount)
 	}
-	for _, name := range []string{"recon_passive", "recon_infra", "recon_osintdork", "recon_scan", "recon_quit", "recon_status", "recon_report"} {
+	for _, name := range []string{"recon_passive", "recon_infra", "recon_osintdork", "recon_scan", "recon_status", "recon_report"} {
 		if !got[name] {
 			t.Errorf("missing tool %q", name)
 		}
