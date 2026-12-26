@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"reconmcp/internal/config"
+	"reconmcp/internal/diff"
 	"reconmcp/internal/modules"
 	"reconmcp/internal/notify"
 	"reconmcp/internal/pipeline"
@@ -57,7 +58,7 @@ func main() {
 func usage() {
 	fmt.Printf(`recon-cli usage:
   recon-cli run <module> --config recon.config.yaml [--domain example.com] [--subs-file subs_passive.txt] [-r 20]
-  recon-cli scan --config recon.config.yaml [--domain example.com] [--modules %s] [-r 20] [--no-canary]
+  recon-cli scan --config recon.config.yaml [--domain example.com] [--modules %s] [--resume] [-r 20] [--no-canary]
   recon-cli quit --config recon.config.yaml
   recon-cli status --config recon.config.yaml
   recon-cli report --config recon.config.yaml
@@ -153,6 +154,7 @@ func cmdScan(args []string) {
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
 	domainOverride := fs.String("domain", "", "override scope.domain from config")
 	modulesFlag := fs.String("modules", "", "comma-separated list of modules to run (default: all registered modules)")
+	resume := fs.Bool("resume", false, "skip modules already completed (done/skipped) in state.json; re-run only what's left")
 	rps := addRPSFlag(fs)
 	noCanary := fs.Bool("no-canary", false, "disable the apex 429 watchdog (blocking_detection.canary_enabled)")
 	if err := fs.Parse(args); err != nil {
@@ -181,6 +183,30 @@ func cmdScan(args []string) {
 		selected = strings.Split(*modulesFlag, ",")
 	}
 
+	// Chargé avant le lock pour pouvoir filtrer la sélection en mode --resume
+	// (et verrouiller sur la liste réellement à relancer).
+	st, err := state.Load(outputDir)
+	if err != nil {
+		fatal(err)
+	}
+
+	// --resume : saute les modules déjà terminés (done/skipped) dans
+	// state.json et ne relance que le reste. Un module `failed`/`interrupted`
+	// est relancé. Les dépendances déjà sur disque restent satisfaites : le
+	// pipeline considère une dépendance absente de `selected` comme déjà faite
+	// (usage standalone), donc filtrer suffit, sans toucher à l'orchestrateur.
+	if *resume {
+		remaining, alreadyDone := filterResume(selected, st)
+		if len(alreadyDone) > 0 {
+			fmt.Printf("Resume: %d module(s) déjà terminés, sautés: %s\n", len(alreadyDone), strings.Join(alreadyDone, ", "))
+		}
+		if len(remaining) == 0 {
+			fmt.Println("Resume: rien à relancer, tous les modules sélectionnés sont déjà terminés. Voir `recon-cli status`.")
+			return
+		}
+		selected = remaining
+	}
+
 	release, err := pipeline.AcquireLock(outputDir, selected)
 	if err != nil {
 		fatal(err)
@@ -195,10 +221,6 @@ func cmdScan(args []string) {
 	cancelCanary := pipeline.StartCanary(ctx, cfg, stop)
 	defer cancelCanary()
 
-	st, err := state.Load(outputDir)
-	if err != nil {
-		fatal(err)
-	}
 	in := modules.Input{
 		Domain:    cfg.Scope.Domain,
 		OrgName:   cfg.Scope.OrgName,
@@ -262,8 +284,8 @@ func cmdScan(args []string) {
 	cancelCanary() // le scan est fini : le canari n'a plus de raison de sonder
 
 	if ctx.Err() != nil {
-		fmt.Println("\nScan interrupted. Re-run `recon-cli scan` to resume remaining modules, or `recon-cli status` to see what's left.")
-		notifyScanEnd(notifier, cfg, st, true)
+		fmt.Println("\nScan interrupted. Re-run `recon-cli scan --resume` to run only the remaining modules, or `recon-cli status` to see what's left.")
+		notifyScanEnd(notifier, cfg, st, true, "")
 		return
 	}
 	// Sérialise recon.json/functionality_map.json/findings.md depuis l'état
@@ -275,13 +297,69 @@ func cmdScan(args []string) {
 		fmt.Printf("Report written:\n  %s\n  %s\n  %s\n", art.Recon, art.FunctionalityMap, art.Findings)
 	}
 	fmt.Println("\nScan finished. See `recon-cli status`.")
-	notifyScanEnd(notifier, cfg, st, false)
+
+	// Recon continu (#4) : nouveautés vs scan précédent, puis rafraîchissement
+	// de la baseline. Best-effort — ne doit jamais faire échouer le scan.
+	newTally := reportDiff(outputDir)
+
+	notifyScanEnd(notifier, cfg, st, false, newTally)
+}
+
+// reportDiff compare les actifs du run courant à la baseline du run précédent,
+// écrit new_since_last.md s'il y a des nouveautés, les affiche, puis rafraîchit
+// la baseline. Renvoie une ligne concise pour la notif ("🆕 12 subs, 40 URLs…"),
+// ou "" (premier run, rien de nouveau, ou erreur best-effort).
+func reportDiff(outputDir string) string {
+	results, firstRun, err := diff.Compute(outputDir)
+	if err != nil {
+		warn("diff vs scan précédent ignoré (continuing): %v", err)
+		return ""
+	}
+	// Dans tous les cas on (re)pose la baseline pour le prochain run.
+	defer func() {
+		if err := diff.UpdateBaseline(outputDir); err != nil {
+			warn("mise à jour de la baseline de diff échouée (continuing): %v", err)
+		}
+	}()
+
+	if firstRun {
+		fmt.Println("Diff: première exécution, baseline établie (pas de comparaison).")
+		return ""
+	}
+	if len(results) == 0 {
+		fmt.Println("Diff: aucune nouveauté depuis le scan précédent.")
+		return ""
+	}
+
+	// Rapport fichier + affichage + ligne concise pour la notif.
+	var report strings.Builder
+	report.WriteString("# Nouveautés depuis le dernier scan\n\n")
+	var tallyParts []string
+	fmt.Println("\nNouveautés depuis le dernier scan :")
+	for _, r := range results {
+		label := strings.TrimSuffix(r.File, ".txt")
+		fmt.Printf("  + %d nouveau(x) dans %s\n", len(r.New), r.File)
+		tallyParts = append(tallyParts, fmt.Sprintf("%d %s", len(r.New), label))
+		report.WriteString(fmt.Sprintf("## %s (%d)\n\n", r.File, len(r.New)))
+		for _, item := range r.New {
+			report.WriteString("- " + item + "\n")
+		}
+		report.WriteString("\n")
+	}
+
+	reportPath := filepath.Join(outputDir, "new_since_last.md")
+	if err := os.WriteFile(reportPath, []byte(report.String()), 0o644); err != nil {
+		warn("écriture de new_since_last.md échouée (continuing): %v", err)
+	} else {
+		fmt.Printf("  → détail : %s\n", reportPath)
+	}
+	return "🆕 **Nouveautés :** " + strings.Join(tallyParts, "  ·  ")
 }
 
 // notifyScanEnd envoie la notification de fin de scan (terminé ou interrompu),
 // best-effort, avec un résumé des actifs trouvés. Le contexte est détaché du
 // scan (Background) pour que la notif parte même quand le scan a été annulé.
-func notifyScanEnd(n *notify.Notifier, cfg *config.Config, st *state.State, interrupted bool) {
+func notifyScanEnd(n *notify.Notifier, cfg *config.Config, st *state.State, interrupted bool, extra string) {
 	if !n.Enabled() {
 		return
 	}
@@ -289,9 +367,29 @@ func notifyScanEnd(n *notify.Notifier, cfg *config.Config, st *state.State, inte
 	if interrupted {
 		event, title = notify.EventScanInterrupted, "⚠️ Scan interrompu — "+cfg.Scope.Domain
 	}
-	if err := n.Send(context.Background(), event, title, scanSummaryMessage(cfg, st)); err != nil {
+	msg := scanSummaryMessage(cfg, st)
+	if extra != "" {
+		msg += "\n" + extra
+	}
+	if err := n.Send(context.Background(), event, title, msg); err != nil {
 		warn("notification %s failed (continuing): %v", event, err)
 	}
+}
+
+// filterResume sépare `selected` en (à relancer, déjà terminés) à partir de
+// state.json : un module `done` ou `skipped` est considéré terminé et sauté ;
+// tout le reste (jamais lancé, `failed`, `interrupted`, `running` orphelin)
+// est relancé. L'ordre de `selected` est préservé.
+func filterResume(selected []string, st *state.State) (remaining, alreadyDone []string) {
+	for _, name := range selected {
+		e, ok := st.Entries[name]
+		if ok && (e.Status == state.StatusDone || e.Status == state.StatusSkipped) {
+			alreadyDone = append(alreadyDone, name)
+			continue
+		}
+		remaining = append(remaining, name)
+	}
+	return remaining, alreadyDone
 }
 
 // moduleIDByName projette la Roadmap en map nom technique -> ID ("passive"->"M1")
@@ -518,8 +616,13 @@ func printStatus(cfg *config.Config, outputDir string) {
 			when = "running " + time.Since(e.StartedAt).Round(time.Second).String()
 		} else {
 			when = e.FinishedAt.Format("15:04:05")
+			// Durée d'exécution (repère les modules lents / le réglage des
+			// timeouts), quand les deux horodatages sont présents.
+			if d := e.Duration(); d > 0 {
+				when += " (" + d.Round(time.Second).String() + ")"
+			}
 		}
-		fmt.Printf("  [%-4s] %-5s %-14s %-16s %s\n", mark, r.ID, r.Module, when, e.Summary)
+		fmt.Printf("  [%-4s] %-5s %-14s %-24s %s\n", mark, r.ID, r.Module, when, e.Summary)
 		if e.Status == state.StatusFailed || e.Status == state.StatusInterrupted {
 			fmt.Printf("           %s\n", e.Error)
 		}

@@ -124,6 +124,7 @@ func (r *Runner) run(ctx context.Context, bin string, args []string, stdin strin
 	}
 	cmd.Stderr = &stderrBuf
 
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting %s: %w", bin, err)
 	}
@@ -149,7 +150,12 @@ func (r *Runner) run(ctx context.Context, bin string, args []string, stdin strin
 	}
 	switch ctx.Err() {
 	case context.DeadlineExceeded:
-		return result, fmt.Errorf("%s timed out after %s", bin, r.Timeout)
+		// Message HONNÊTE : on rapporte le temps réellement écoulé, pas r.Timeout.
+		// Le ctx effectif est le plus court entre r.Timeout (global) et un
+		// éventuel deadline dérivé posé par l'appelant (ex. les timeouts dédiés
+		// de M2/M3/M7). Rapporter r.Timeout (30 min) alors qu'un deadline dérivé
+		// de 8 min a expiré donnait des « timed out after 30m0s » trompeurs.
+		return result, fmt.Errorf("%s timed out after %s", bin, time.Since(start).Round(time.Second))
 	case context.Canceled:
 		// Arrêt volontaire (Ctrl+C / `recon-cli quit`), pas une vraie panne :
 		// on garde quand même stdout/stderr déjà capturés.

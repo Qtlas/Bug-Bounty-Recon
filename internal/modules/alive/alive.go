@@ -9,12 +9,14 @@ package alive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -25,6 +27,13 @@ import (
 )
 
 const Name = "alive"
+
+// gowitnessTimeout borne la capture d'écran (headless Chromium par host). Sur
+// une grande liste de hosts vivants, gowitness peut traîner longtemps et, comme
+// il tourne dans le même errgroup que whatweb/webanalyze, retenir tout le
+// module. Les screenshots sont écrits au fil de l'eau sur disque : un timeout
+// garde donc ce qui a déjà été capturé.
+const gowitnessTimeout = 10 * time.Minute
 
 type Module struct {
 	cfg *config.Config
@@ -355,9 +364,15 @@ func (m *Module) runGowitness(ctx context.Context, aliveSubsPath, screenshotsDir
 	}
 	// gowitness v3 : sous-commande `scan file`, screenshots via --screenshot-path
 	// (l'ancienne CLI v2 `gowitness file -f ... -P ...` n'existe plus et échoue).
+	gctx, cancel := context.WithTimeout(ctx, gowitnessTimeout)
+	defer cancel()
 	args := []string{"scan", "file", "-f", aliveSubsPath, "--screenshot-path", screenshotsDir, "--no-http"}
-	if _, err := m.run.Run(ctx, "gowitness", args, nil); err != nil {
-		warn("gowitness failed (continuing): %v", err)
+	if _, err := m.run.Run(gctx, "gowitness", args, nil); err != nil {
+		if errors.Is(gctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			warn("gowitness a atteint son timeout dédié de %s (continuing), screenshots déjà capturés gardés", gowitnessTimeout)
+		} else {
+			warn("gowitness failed (continuing): %v", err)
+		}
 	}
 }
 

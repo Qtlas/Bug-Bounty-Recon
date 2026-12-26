@@ -53,6 +53,27 @@ type errToolCrashed struct{}
 
 func (errToolCrashed) Error() string { return "tool crashed: exit status 2" }
 
+func TestEntry_Duration(t *testing.T) {
+	start := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		e    Entry
+		want time.Duration
+	}{
+		{"normal", Entry{StartedAt: start, FinishedAt: start.Add(90 * time.Second)}, 90 * time.Second},
+		{"started manquant", Entry{FinishedAt: start}, 0},
+		{"finished manquant (en cours)", Entry{StartedAt: start}, 0},
+		{"fin avant début (horloge incohérente)", Entry{StartedAt: start, FinishedAt: start.Add(-time.Second)}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.e.Duration(); got != c.want {
+				t.Errorf("Duration() = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // TestSave_AtomicNoTemp vérifie que Save ne laisse aucun fichier temporaire
 // derrière lui et que le résultat est relisable par Load : la propriété clé
 // de l'écriture atomique utilisée pour que `status` depuis un autre terminal

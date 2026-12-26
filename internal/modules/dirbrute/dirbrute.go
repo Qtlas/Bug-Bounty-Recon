@@ -6,12 +6,15 @@ package dirbrute
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -22,6 +25,14 @@ import (
 )
 
 const Name = "dirbrute"
+
+// dirBruteTimeout borne l'étape de bruteforce de répertoires (dirsearch sur
+// toute la liste, ou feroxbuster par host). Un bruteforce de chemins avec une
+// grosse wordlist sur plusieurs hosts est le cas type qui sature le budget
+// global de 30 min ; on lui donne son propre deadline. dirsearch écrit en
+// continu via -o (partiel gardé sur disque) ; pour feroxbuster on conserve le
+// stdout partiel déjà collecté.
+const dirBruteTimeout = 15 * time.Minute
 
 var sensitiveExtRe = regexp.MustCompile(`(?i)\.(sql|bak|env|pem|key|git|log|DS_Store)(\?|$)`)
 
@@ -73,11 +84,18 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 // activé (RECON.md : "alternative vitesse"), dirsearch sur toute la liste
 // sinon (comportement par défaut).
 func (m *Module) runDirBrute(ctx context.Context, aliveSubsPath string, hosts []string, outPath string) {
+	ctx, cancel := context.WithTimeout(ctx, dirBruteTimeout)
+	defer cancel()
+
 	if !m.cfg.Modules.FastDirbrute {
 		args := []string{"-l", aliveSubsPath, "--full-url", "-e", "php,env,json,yaml,bak,zip,sql,conf", "-o", outPath}
 		args = append(args, ratelimit.ToolRateArgs("dirsearch", m.cfg.RPSFor(Name))...)
 		if _, err := m.run.Run(ctx, "dirsearch", args, nil); err != nil {
-			warn("dirsearch failed (continuing): %v", err)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				warn("dirsearch a atteint le timeout dédié de %s (continuing), partiel écrit par -o gardé", dirBruteTimeout)
+			} else {
+				warn("dirsearch failed (continuing): %v", err)
+			}
 		}
 		return
 	}
@@ -87,6 +105,7 @@ func (m *Module) runDirBrute(ctx context.Context, aliveSubsPath string, hosts []
 		threads = 10
 	}
 	sem := make(chan struct{}, threads)
+	var mu sync.Mutex
 	var lines []string
 	var g errgroup.Group
 	for _, host := range hosts {
@@ -104,11 +123,18 @@ func (m *Module) runDirBrute(ctx context.Context, aliveSubsPath string, hosts []
 			}
 			args = append(args, ratelimit.ToolRateArgs("feroxbuster", m.cfg.RPSFor(Name))...)
 			result, err := m.run.Run(ctx, "feroxbuster", args, nil)
+			// Garde le partiel même sur erreur (timeout dédié / non-zéro) :
+			// feroxbuster a pu trouver des chemins avant d'être coupé.
+			if result != nil {
+				if partial := splitNonEmpty(result.Stdout); len(partial) > 0 {
+					mu.Lock()
+					lines = append(lines, partial...)
+					mu.Unlock()
+				}
+			}
 			if err != nil {
 				warn("feroxbuster on %s failed (continuing): %v", host, err)
-				return nil
 			}
-			lines = append(lines, splitNonEmpty(result.Stdout)...)
 			return nil
 		})
 	}
@@ -149,6 +175,7 @@ func (m *Module) runBfac(ctx context.Context, hosts []string, outPath string) {
 		threads = 10
 	}
 	sem := make(chan struct{}, threads)
+	var mu sync.Mutex
 	var lines []string
 	var g errgroup.Group
 	for _, host := range hosts {
@@ -167,8 +194,10 @@ func (m *Module) runBfac(ctx context.Context, hosts []string, outPath string) {
 				return nil
 			}
 			if out := strings.TrimSpace(result.Stdout); out != "" {
+				mu.Lock()
 				lines = append(lines, "== "+host+" ==")
 				lines = append(lines, splitNonEmpty(out)...)
+				mu.Unlock()
 			}
 			return nil
 		})
