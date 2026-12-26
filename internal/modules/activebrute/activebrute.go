@@ -41,6 +41,14 @@ const (
 	maxFfufWords    = 2000
 	ffufTimeout     = 6 * time.Minute
 	ffufWordlistTmp = "ffuf_wordlist.txt"
+	// permuteResolveTimeout borne le puredns resolve de l'étape permutation :
+	// sur un domaine wildcard chaque permutation « résout » et la validation
+	// traîne jusqu'au timeout global de 30 min pour ~0 résultat utile.
+	permuteResolveTimeout = 8 * time.Minute
+	// bruteforceTimeout borne le puredns bruteforce (wordlist 100k) : observé
+	// atteignant le budget global 30 min sur une cible non-wildcard, surtout
+	// quand le rps global bride aussi le DNS. Partiel (-w) gardé au timeout.
+	bruteforceTimeout = 12 * time.Minute
 )
 
 type Module struct {
@@ -132,9 +140,22 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 // bruteforceViaPuredns lance le bruteforce DNS standard décrit dans RECON.md.
 func (m *Module) bruteforceViaPuredns(ctx context.Context, domain, outPath string) error {
 	args := []string{"bruteforce", m.cfg.Wordlists.DNS, domain, "-r", m.cfg.Resolvers, "-w", outPath}
-	args = append(args, ratelimit.ToolRateArgs("puredns", m.cfg.RPSFor(Name))...)
-	_, err := m.run.Run(ctx, "puredns", args, nil)
-	return err
+	// DNS vers résolveurs, pas la cible : débit dédié (DNSRPSFor), hors plafond
+	// HTTP et hors canari — sinon un -r 10 de politesse HTTP rend le bruteforce
+	// 100k inutilisable sur une cible non-wildcard.
+	args = append(args, ratelimit.ToolRateArgs("puredns", m.cfg.DNSRPSFor(Name))...)
+	bctx, cancel := context.WithTimeout(ctx, bruteforceTimeout)
+	defer cancel()
+	if _, err := m.run.Run(bctx, "puredns", args, nil); err != nil {
+		// Timeout dédié atteint : pas une panne, on garde le partiel (-w) et on
+		// continue sans bruit d'échec. Les autres erreurs restent remontées.
+		if errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			warn("puredns bruteforce a atteint son timeout dédié de %s (continuing), résultats partiels gardés", bruteforceTimeout)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // bruteforceViaFfuf est le fallback documenté pour une target en wildcard
@@ -318,8 +339,18 @@ func (m *Module) permuteAndResolve(ctx context.Context, subsFile, outputDir, per
 	}
 
 	resolveArgs := []string{"resolve", permutedPath, "-r", m.cfg.Resolvers, "-w", permutedAlivePath}
-	resolveArgs = append(resolveArgs, ratelimit.ToolRateArgs("puredns", m.cfg.RPSFor(Name))...)
-	if _, err := m.run.Run(ctx, "puredns", resolveArgs, nil); err != nil {
+	// Résolution DNS (résolveurs, pas la cible) : débit DNS dédié, voir bruteforceViaPuredns.
+	resolveArgs = append(resolveArgs, ratelimit.ToolRateArgs("puredns", m.cfg.DNSRPSFor(Name))...)
+	rctx, cancel := context.WithTimeout(ctx, permuteResolveTimeout)
+	defer cancel()
+	if _, err := m.run.Run(rctx, "puredns", resolveArgs, nil); err != nil {
+		// Timeout dédié atteint (typiquement wildcard) : ce n'est pas une panne,
+		// on garde ce que puredns a déjà écrit (-w) et on continue sans bruit
+		// d'échec. Les autres erreurs restent remontées.
+		if errors.Is(rctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			warn("permutation: puredns resolve a atteint son timeout dédié de %s (continuing), résultats partiels gardés", permuteResolveTimeout)
+			return len(readLines(permutedAlivePath)), nil
+		}
 		return 0, fmt.Errorf("puredns resolve: %w", err)
 	}
 

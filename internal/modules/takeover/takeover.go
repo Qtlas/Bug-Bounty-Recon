@@ -102,7 +102,9 @@ func (m *Module) runSubzy(ctx context.Context, allSubsPath, outPath string) int 
 
 func (m *Module) runDnsxCname(ctx context.Context, allSubsPath, outPath string) int {
 	args := []string{"-retry", "3", "-cname", "-l", allSubsPath, "-resp", "-silent"}
-	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.RPSFor(Name))...)
+	// Requêtes DNS vers résolveurs (pas la cible) : débit DNS dédié, hors
+	// plafond HTTP et hors canari (voir config.DNSRPSFor).
+	args = append(args, ratelimit.ToolRateArgs("dnsx", m.cfg.DNSRPSFor(Name))...)
 	result, err := m.run.Run(ctx, "dnsx", args, nil)
 	if err != nil {
 		warn("dnsx -cname failed (continuing): %v", err)

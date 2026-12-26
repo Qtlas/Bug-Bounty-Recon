@@ -24,6 +24,7 @@ type Config struct {
 	Modules           ModulesToggle     `yaml:"modules"`
 	ToolPaths         map[string]string `yaml:"tool_paths"`
 	OutputDir         string            `yaml:"output_dir"`
+	Notifications     Notifications     `yaml:"notifications"`
 
 	// rpsFactorMilli est le facteur de débit courant en pour-mille (1000 =
 	// 100 %), partagé entre toutes les goroutines du scan. Le canari (voir
@@ -38,6 +39,35 @@ type Scope struct {
 	OrgName string `yaml:"org_name"`
 }
 
+// Notifications configure les notifications sortantes (scan démarré / terminé /
+// interrompu). Un canal par type ; seul Discord (webhook) est câblé pour
+// l'instant. Voir internal/notify.
+type Notifications struct {
+	Discord DiscordNotify `yaml:"discord"`
+}
+
+// DiscordNotify : notifications via un webhook de salon Discord. PRIVILÉGIER
+// WebhookEnv (nom d'une variable d'environnement contenant l'URL) pour ne pas
+// versionner le secret. Webhook (URL en clair) reste accepté par commodité mais
+// n'a pas sa place dans un fichier suivi par git.
+type DiscordNotify struct {
+	WebhookEnv string   `yaml:"webhook_env"` // nom de la var d'env contenant l'URL du webhook (recommandé)
+	Webhook    string   `yaml:"webhook"`     // URL directe (déconseillé : secret) ; fallback si WebhookEnv vide/absent de l'env
+	Events     []string `yaml:"events"`      // sous-ensemble d'événements à notifier ; vide = tous
+}
+
+// DiscordWebhookURL résout l'URL effective : d'abord la variable d'env nommée
+// par WebhookEnv, sinon l'URL en clair. Renvoie "" si rien n'est configuré
+// (notifications désactivées).
+func (n Notifications) DiscordWebhookURL() string {
+	if env := n.Discord.WebhookEnv; env != "" {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	return n.Discord.Webhook
+}
+
 type Wordlists struct {
 	DNS          string `yaml:"dns"`
 	Web          string `yaml:"web"`
@@ -46,8 +76,14 @@ type Wordlists struct {
 }
 
 type RateLimits struct {
-	DefaultThreads        int                        `yaml:"default_threads"`
-	DefaultRPS            int                        `yaml:"default_rps"`
+	DefaultThreads int `yaml:"default_threads"`
+	DefaultRPS     int `yaml:"default_rps"`
+	// DNSRPS borne le débit de requêtes DNS/s vers les RÉSOLVEURS (puredns,
+	// dnsx). Indépendant de default_rps/-r (politesse HTTP vers la cible) et du
+	// canari : ces outils tapent des résolveurs publics, pas la cible, donc les
+	// brider au débit HTTP (ex. 10 rps) rendait le bruteforce 100k inutilisable.
+	// 0 = pas de plafond (puredns/massdns gèrent leur propre concurrence).
+	DNSRPS                int                        `yaml:"dns_rps"`
 	DefaultTimeoutMinutes int                        `yaml:"default_timeout_minutes"` // budget par commande externe lancée (pas pour tout le run)
 	PerModule             map[string]ModuleRateLimit `yaml:"per_module"`
 }
@@ -269,6 +305,20 @@ func (c *Config) RPSFor(module string) int {
 		scaled = 1
 	}
 	return scaled
+}
+
+// DNSRPSFor renvoie le plafond de requêtes DNS/s vers les résolveurs pour les
+// outils de résolution (puredns, dnsx). Contrairement à RPSFor, il n'applique
+// NI le facteur du canari (ReduceRPS) NI default_rps : la résolution DNS ne
+// touche pas la cible mais des résolveurs publics, elle ne doit donc pas être
+// ralentie par la politesse HTTP ni par un 429 détecté sur l'apex. 0 = pas de
+// plafond (flag non ajouté, puredns/massdns s'auto-limitent). Un override
+// per_module.<m>.rps n'entre volontairement pas en jeu ici.
+func (c *Config) DNSRPSFor(module string) int {
+	if c.RateLimits.DNSRPS < 0 {
+		return 0
+	}
+	return c.RateLimits.DNSRPS
 }
 
 // ReduceRPS abaisse le facteur de débit courant en le multipliant par factor
