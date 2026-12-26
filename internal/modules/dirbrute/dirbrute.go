@@ -1,7 +1,7 @@
-// Package dirbrute implements directory bruteforce and sensitive-file
-// discovery. Three independent branches run in parallel: dirsearch (or
-// feroxbuster if modules.fast_dirbrute), a grep over waybackurls for
-// sensitive files, and bfac per host.
+// Package dirbrute implémente M9 (dir_bruteforce_sensitive), voir RECON.md.
+// Trois branches indépendantes en parallèle : dirsearch (ou feroxbuster si
+// modules.fast_dirbrute, alternative vitesse documentée), un grep sur
+// waybackurls pour les fichiers sensibles, bfac par host.
 package dirbrute
 
 import (
@@ -15,9 +15,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "dirbrute"
@@ -35,7 +36,7 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes alive_subs.txt, the output of alive.
+// DependsOn : consomme alive_subs.txt, la sortie de M5.
 func (m *Module) DependsOn() []string { return []string{"alive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -68,11 +69,13 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// runDirBrute uses feroxbuster per host if modules.fast_dirbrute is set,
-// dirsearch over the whole list otherwise (the default).
+// runDirBrute utilise feroxbuster par host si modules.fast_dirbrute est
+// activé (RECON.md : "alternative vitesse"), dirsearch sur toute la liste
+// sinon (comportement par défaut).
 func (m *Module) runDirBrute(ctx context.Context, aliveSubsPath string, hosts []string, outPath string) {
 	if !m.cfg.Modules.FastDirbrute {
 		args := []string{"-l", aliveSubsPath, "--full-url", "-e", "php,env,json,yaml,bak,zip,sql,conf", "-o", outPath}
+		args = append(args, ratelimit.ToolRateArgs("dirsearch", m.cfg.RPSFor(Name))...)
 		if _, err := m.run.Run(ctx, "dirsearch", args, nil); err != nil {
 			warn("dirsearch failed (continuing): %v", err)
 		}
@@ -99,6 +102,7 @@ func (m *Module) runDirBrute(ctx context.Context, aliveSubsPath string, hosts []
 				"-u", "https://" + host, "-w", m.cfg.Wordlists.Web, "-t", "300", "-k", "-d", "3",
 				"-x", "php,html,json,js,log,txt,bak,old,zip,tar,gz", "-q",
 			}
+			args = append(args, ratelimit.ToolRateArgs("feroxbuster", m.cfg.RPSFor(Name))...)
 			result, err := m.run.Run(ctx, "feroxbuster", args, nil)
 			if err != nil {
 				warn("feroxbuster on %s failed (continuing): %v", host, err)

@@ -1,6 +1,6 @@
-// Package runner is the single point of contact with external binaries
-// (subfinder, httpx, ffuf, ...). Centralizing here keeps each module from
-// reimplementing timeout handling, output capture, and presence checks.
+// Package runner est le point de contact unique avec les binaires externes
+// (subfinder, httpx, ffuf...). Centraliser ici évite à chaque module de
+// réimplémenter timeout/capture/vérification de présence du binaire.
 package runner
 
 import (
@@ -25,9 +25,9 @@ func New(timeout time.Duration) *Runner {
 	return &Runner{Timeout: timeout}
 }
 
-// LineFunc is called for each line of stdout as it arrives, useful for a
-// module that wants to inspect output live (for example, the blocking
-// detector watching status codes returned by ffuf/httpx).
+// LineFunc est appelé pour chaque ligne de stdout au fur et à mesure,
+// utile pour un module qui veut inspecter la sortie en direct (ex. le
+// détecteur de blocage sur les codes de statut renvoyés par ffuf/httpx).
 type LineFunc func(line string)
 
 type Result struct {
@@ -36,10 +36,11 @@ type Result struct {
 	ExitCode int
 }
 
-// PythonScript builds the "python3 {path} {args...}" invocation for tools
-// distributed as a plain script (no pip/go install package with a stable
-// binary on PATH), see config.Config.ToolPath. ok=false if path is empty:
-// the caller should warn-and-skip rather than guess a path.
+// PythonScript construit l'invocation "python3 {path} {args...}" pour les
+// outils distribués en simple script git clone (pas de paquet pip/go install
+// avec un binaire stable sur le PATH), voir config.Config.ToolPath. ok=false
+// si path est vide : à l'appelant de warn-and-skip plutôt que de deviner un
+// chemin.
 func PythonScript(path string, args []string) (bin string, fullArgs []string, ok bool) {
 	if path == "" {
 		return "", nil, false
@@ -47,9 +48,9 @@ func PythonScript(path string, args []string) (bin string, fullArgs []string, ok
 	return "python3", append([]string{path}, args...), true
 }
 
-// EnsureInstalled checks that a binary is present on PATH before a module
-// uses it, to fail explicitly rather than with a cryptic exec error in the
-// middle of the pipeline. Also used by the doctor command.
+// EnsureInstalled vérifie qu'un binaire est présent sur le PATH avant qu'un
+// module ne l'utilise, pour échouer explicitement plutôt qu'avec une erreur
+// exec cryptique en plein milieu du pipeline. Utilisé aussi par `doctor`.
 func EnsureInstalled(bin string) error {
 	if _, err := exec.LookPath(bin); err != nil {
 		return fmt.Errorf("required tool %q not found on PATH: %w", bin, err)
@@ -57,11 +58,11 @@ func EnsureInstalled(bin string) error {
 	return nil
 }
 
-// FirstInstalled returns the first of the given names present on PATH, and
-// false if none. Useful for tools whose binary name varies by fork or by the
-// casing `go install` produces (for example, AnalyticsRelationships vs
-// analyticsrelationships). The caller passes the known variants; we take the
-// first found rather than bet on one spelling.
+// FirstInstalled renvoie le premier des noms donnés présent sur le PATH, et
+// false si aucun. Sert aux outils dont le nom du binaire varie selon le fork
+// ou la casse du dépôt produite par `go install` (ex. AnalyticsRelationships
+// vs analyticsrelationships). L'appelant passe les variantes connues ; on
+// prend la première trouvée plutôt que de parier sur une orthographe.
 func FirstInstalled(names ...string) (string, bool) {
 	for _, n := range names {
 		if _, err := exec.LookPath(n); err == nil {
@@ -71,29 +72,31 @@ func FirstInstalled(names ...string) (string, bool) {
 	return "", false
 }
 
-// Run executes bin with args, streaming each line of stdout to onLine if
-// provided (may be nil).
+// Run exécute bin avec args, en streamant chaque ligne de stdout vers
+// onLine si fourni (peut être nil).
 func (r *Runner) Run(ctx context.Context, bin string, args []string, onLine LineFunc) (*Result, error) {
 	return r.run(ctx, bin, args, "", nil, onLine)
 }
 
-// RunWithInput executes bin with args like Run, but feeds it `stdin` on its
-// standard input. Needed for binaries that take input piped on stdin rather
-// than as an argument or file.
+// RunWithInput exécute bin avec args comme Run, mais lui fournit `stdin` sur
+// son entrée standard. Nécessaire pour les binaires que RECON.md documente
+// avec un `echo ... |` en entrée plutôt qu'un argument ou un fichier
+// (mapcidr, dnsx -ptr, metabigor net --org, voir M3).
 func (r *Runner) RunWithInput(ctx context.Context, bin string, args []string, stdin string, onLine LineFunc) (*Result, error) {
 	return r.run(ctx, bin, args, stdin, nil, onLine)
 }
 
-// RunWithEnv executes bin with args like Run, adding `env` ("KEY=VALUE"
-// entries) to the inherited environment. Needed for binaries that
-// authenticate or configure themselves through an environment variable
-// rather than a flag.
+// RunWithEnv exécute bin avec args comme Run, en ajoutant `env` (des entrées
+// "KEY=VALUE") à l'environnement hérité. Nécessaire pour les binaires qui
+// s'authentifient ou se configurent via variable d'environnement plutôt que
+// via un flag (ex. PDCP_API_KEY pour asnmap, voir M3).
 func (r *Runner) RunWithEnv(ctx context.Context, bin string, args []string, env []string, onLine LineFunc) (*Result, error) {
 	return r.run(ctx, bin, args, "", env, onLine)
 }
 
-// RunWithInputEnv combines RunWithInput and RunWithEnv (for a binary that
-// needs both stdin and an environment variable).
+// RunWithInputEnv combine RunWithInput et RunWithEnv (ex. metabigor, qui a
+// besoin à la fois de stdin et d'une variable d'environnement de contournement,
+// voir M3).
 func (r *Runner) RunWithInputEnv(ctx context.Context, bin string, args []string, stdin string, env []string, onLine LineFunc) (*Result, error) {
 	return r.run(ctx, bin, args, stdin, env, onLine)
 }
@@ -148,8 +151,8 @@ func (r *Runner) run(ctx context.Context, bin string, args []string, stdin strin
 	case context.DeadlineExceeded:
 		return result, fmt.Errorf("%s timed out after %s", bin, r.Timeout)
 	case context.Canceled:
-		// Intentional stop (Ctrl+C / quit), not a real failure: keep whatever
-		// stdout/stderr was already captured.
+		// Arrêt volontaire (Ctrl+C / `recon-cli quit`), pas une vraie panne :
+		// on garde quand même stdout/stderr déjà capturés.
 		return result, fmt.Errorf("%s interrupted: %w", bin, context.Canceled)
 	}
 	if waitErr != nil {

@@ -30,7 +30,7 @@ output_dir: ../../targets/demo/
 		t.Fatalf("Load: %v", err)
 	}
 
-	// Relative -> resolved against the config file's directory.
+	// Relatif -> résolu contre le dossier du fichier de config.
 	if want := filepath.Join(dir, "wl/dns.txt"); cfg.Wordlists.DNS != want {
 		t.Errorf("dns = %q, want %q", cfg.Wordlists.DNS, want)
 	}
@@ -40,23 +40,23 @@ output_dir: ../../targets/demo/
 	if want := filepath.Join(dir, "scripts/favUp.py"); cfg.ToolPaths["favup"] != want {
 		t.Errorf("favup = %q, want %q", cfg.ToolPaths["favup"], want)
 	}
-	// Already absolute -> unchanged.
+	// Déjà absolu -> inchangé.
 	if cfg.Wordlists.Web != "/abs/web.txt" {
-		t.Errorf("web (absolute) modified: %q", cfg.Wordlists.Web)
+		t.Errorf("web (absolu) modifié: %q", cfg.Wordlists.Web)
 	}
 
-	// ~ expanded to the user's home.
+	// ~ expansé vers le home de l'utilisateur.
 	home, _ := os.UserHomeDir()
 	if want := filepath.Join(home, ".config/webanalyze/technologies.json"); cfg.ToolPaths["tilde"] != want {
 		t.Errorf("tilde = %q, want %q", cfg.ToolPaths["tilde"], want)
 	}
 	if cfg.ToolPaths["webanalyze_apps"] != "/opt/webanalyze/technologies.json" {
-		t.Errorf("webanalyze_apps (absolute) modified: %q", cfg.ToolPaths["webanalyze_apps"])
+		t.Errorf("webanalyze_apps (absolu) modifié: %q", cfg.ToolPaths["webanalyze_apps"])
 	}
-	// Every resolved path is absolute.
+	// Tous les chemins résolus sont absolus.
 	for _, p := range []string{cfg.OutputDir, cfg.Resolvers, cfg.Wordlists.DNS, cfg.ToolPaths["favup"]} {
 		if !filepath.IsAbs(p) {
-			t.Errorf("path not absolute after resolution: %q", p)
+			t.Errorf("chemin non absolu après résolution: %q", p)
 		}
 	}
 }

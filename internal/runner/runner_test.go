@@ -3,7 +3,7 @@ package runner
 import "testing"
 
 func TestFirstInstalled(t *testing.T) {
-	// "sh" is present on any POSIX system; the first name is not.
+	// "sh" est présent sur tout système POSIX ; le second nom ne l'est pas.
 	got, ok := FirstInstalled("definitely-not-a-real-binary-xyz", "sh")
 	if !ok || got != "sh" {
 		t.Errorf("FirstInstalled(...) = %q,%v ; want sh,true", got, ok)

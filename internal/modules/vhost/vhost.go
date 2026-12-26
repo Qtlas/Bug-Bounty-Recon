@@ -1,8 +1,8 @@
-// Package vhost implements virtual-host enumeration. It fuzzes the Host header
-// against the IPs discovered by infra (plus originip's candidates, best-effort
-// since the two are sibling branches not guaranteed to finish together), one
-// ffuf per IP in parallel (bounded by ThreadsFor), plus hosthunter (a script,
-// see config.ToolPath("hosthunter")).
+// Package vhost implémente M6 (vhost_enum), voir RECON.md. Fuzzing du
+// header Host sur les IPs découvertes par M3 (+ M4 en best-effort, les deux
+// étant des branches sœurs de M6 dans le graphe, pas garanties finies en
+// même temps), un ffuf par IP en parallèle (borné par ThreadsFor), plus
+// hosthunter (script Python, voir config.ToolPath("hosthunter")).
 package vhost
 
 import (
@@ -17,10 +17,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/ratelimit"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "vhost"
@@ -38,10 +38,10 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: ["alive"], like originip/urldiscovery/takeover, siblings of the
-// fan-out after alive. ips_asn.txt (infra) is guaranteed ready (infra ->
-// merge -> alive in the chain); origin_ip_candidates.txt (originip) is a
-// bonus read best-effort only if it already exists.
+// DependsOn : ["alive"], comme M4/M7/M13, siblings du fan-out après M5 dans
+// le graphe de RECON.md. ips_asn.txt (M3) est garanti prêt (M3 -> merge ->
+// M5 dans la chaîne), origin_ip_candidates.txt (M4) est un bonus lu en
+// best-effort seulement s'il existe déjà.
 func (m *Module) DependsOn() []string { return []string{"alive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -94,11 +94,11 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// fuzzHosts runs one ffuf per IP (Host-header fuzzing), with at most
-// ThreadsFor(Name) IPs in flight at once (each ffuf manages its own internal
-// -t via the thread count passed as an argument). One blocking Detector per
-// IP: no counter shared across concurrent processes (see internal/ratelimit,
-// not thread-safe by design).
+// fuzzHosts lance un ffuf par IP (Host-header fuzzing), borné par
+// ThreadsFor(Name) IPs en vol simultanément (chaque ffuf gère lui-même son
+// propre -t interne via le thread count passé en argument). Un Detector de
+// blocage par IP : pas de compteur partagé entre process concurrents (voir
+// internal/ratelimit, non thread-safe par construction).
 func (m *Module) fuzzHosts(ctx context.Context, ips []string, domain string, collect func(string)) {
 	if domain == "" {
 		return
@@ -135,6 +135,7 @@ func (m *Module) fuzzOneIP(ctx context.Context, ip, domain string, collect func(
 		"-mc", "200,301,302,401,403",
 		"-s",
 	}
+	args = append(args, ratelimit.ToolRateArgs("ffuf", m.cfg.RPSFor(Name))...)
 	detector := ratelimit.NewDetector(m.cfg.BlockingDetection.MaxConsecutive403, m.cfg.BlockingDetection.MaxConsecutive429, m.cfg.BlockingDetection.OnTrigger)
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -154,9 +155,13 @@ func (m *Module) fuzzOneIP(ctx context.Context, ip, domain string, collect func(
 			warn("blocking detected on %s (status %d), aborting per blocking_detection.on_trigger=abort", ip, status)
 			cancel()
 		case ratelimit.ActionPauseAndReduce:
-			warn("blocking detected on %s, pausing %ds", ip, m.cfg.BlockingDetection.PauseSeconds)
-			// No blocking sleep here: each IP runs in its own goroutine, a
-			// local sleep would only slow this branch.
+			// Réduit le débit partagé pour les IP/modules démarrés ensuite :
+			// l'appel ffuf en vol sur cette IP garde son -rate (pas re-bridable),
+			// mais les goroutines qui démarrent après liront le plafond abaissé.
+			// Pas de sleep bloquant ici : chaque IP tourne dans sa propre
+			// goroutine, un sleep local ne ralentirait que cette branche.
+			m.cfg.ReduceRPS(m.cfg.BlockingDetection.ReduceFactor)
+			warn("blocking detected on %s, reduced shared rate (factor now %.2f)", ip, m.cfg.RPSFactor())
 		case ratelimit.ActionAlertOnly:
 			warn("blocking detected on %s (alert only, continuing)", ip)
 		}
@@ -166,13 +171,13 @@ func (m *Module) fuzzOneIP(ctx context.Context, ip, domain string, collect func(
 	}
 }
 
-// runHostHunter writes the merged IP list to a temporary file (hosthunter
-// expects a file argument, not stdin) then runs the script
-// (config.ToolPath("hosthunter")).
+// runHostHunter écrit la liste d'IPs fusionnée dans un fichier temporaire
+// (hosthunter attend un fichier en argument, pas stdin, voir RECON.md) puis
+// lance le script (config.ToolPath("hosthunter")).
 func (m *Module) runHostHunter(ctx context.Context, ips []string, outputDir string, collect func(string)) {
 	scriptPath, ok := m.cfg.ToolPath("hosthunter")
 	if !ok {
-		warn("tool_paths.hosthunter not configured, skipping")
+		warn("tool_paths.hosthunter not configured, skipping (see RECON.md M6)")
 		return
 	}
 	ipsPath := filepath.Join(outputDir, "vhost_ips.txt")

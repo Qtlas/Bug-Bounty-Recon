@@ -1,8 +1,8 @@
-// Package jsanalysis implements JavaScript analysis for leaked secrets. Every
-// branch (subjs, jsleak, lazyegg, source maps, trufflehog filesystem)
-// consumes only js_urls.txt (output of urldiscovery) and is independent of
-// the others: they run in parallel. lazyegg is a Python script (see
-// config.ToolPath("lazyegg")).
+// Package jsanalysis implémente M8 (js_analysis_secrets), voir RECON.md.
+// Toutes les branches (subjs, jsleak, lazyegg, source maps, trufflehog
+// filesystem) ne consomment que js_urls.txt (sortie M7), indépendantes les
+// unes des autres : tournent en parallèle. lazyegg est un script Python
+// (voir config.ToolPath("lazyegg")).
 package jsanalysis
 
 import (
@@ -20,9 +20,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "jsanalysis"
@@ -38,7 +38,7 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: consumes js_urls.txt, the JS category of urldiscovery.
+// DependsOn : consomme js_urls.txt, la catégorie JS de M7.
 func (m *Module) DependsOn() []string { return []string{"urldiscovery"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -66,9 +66,9 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	g.Go(func() error { mapsFound = m.fetchSourceMaps(ctx, urls, sourcemapsDir); return nil })
 	g.Wait()
 
-	// trufflehog needs the JS files on disk: downloaded after the branches
-	// above (independent of them, but we reuse the same URLs without a second
-	// HTTP pass), then scanned.
+	// trufflehog a besoin des fichiers JS sur disque : téléchargés après les
+	// branches ci-dessus (indépendant d'elles, mais autant réutiliser les
+	// mêmes URLs sans dupliquer un 2e passage HTTP), puis scannés.
 	downloaded := m.downloadJS(ctx, urls, downloadDir)
 	m.runTrufflehogFS(ctx, downloadDir, secretsPath)
 
@@ -97,8 +97,8 @@ func (m *Module) runSubjs(ctx context.Context, urls []string, outPath string) {
 	}
 }
 
-// runPerURL runs `bin flags... <url>` for each URL, bounded by
-// ThreadsFor(Name).
+// runPerURL exécute `bin flags... <url>` pour chaque URL, borné par
+// ThreadsFor(Name), équivalent du `xargs -P {threads}` de RECON.md.
 func (m *Module) runPerURL(ctx context.Context, bin string, urls []string, flags []string, outPath string) {
 	lines := m.forEachURL(ctx, urls, func(ctx context.Context, url string) string {
 		result, err := m.run.Run(ctx, bin, append(append([]string{}, flags...), url), nil)
@@ -116,7 +116,7 @@ func (m *Module) runPerURL(ctx context.Context, bin string, urls []string, flags
 func (m *Module) runLazyegg(ctx context.Context, urls []string, outPath string) {
 	scriptPath, ok := m.cfg.ToolPath("lazyegg")
 	if !ok {
-		warn("tool_paths.lazyegg not configured, skipping")
+		warn("tool_paths.lazyegg not configured, skipping (see RECON.md M8)")
 		return
 	}
 	lines := m.forEachURL(ctx, urls, func(ctx context.Context, url string) string {
@@ -133,8 +133,9 @@ func (m *Module) runLazyegg(ctx context.Context, urls []string, outPath string) 
 	}
 }
 
-// fetchSourceMaps tries `{url}.map` over direct HTTP: a source map left
-// enabled in production exposes the un-minified source.
+// fetchSourceMaps tente `{url}.map` en HTTP direct (pas de binaire dédié
+// documenté dans RECON.md pour cette étape) : une source map mal désactivée
+// en prod expose le code source non minifié.
 func (m *Module) fetchSourceMaps(ctx context.Context, urls []string, sourcemapsDir string) int {
 	client := &http.Client{Timeout: 15 * time.Second}
 	var found int
@@ -167,8 +168,9 @@ func (m *Module) fetchSourceMaps(ctx context.Context, urls []string, sourcemapsD
 	return found
 }
 
-// downloadJS fetches each JS file's content for the trufflehog filesystem
-// scan (which needs local files, not URLs).
+// downloadJS récupère le contenu de chaque JS pour le scan trufflehog
+// filesystem (RECON.md : "trufflehog filesystem sur les JS téléchargés",
+// nécessite des fichiers locaux, pas des URLs).
 func (m *Module) downloadJS(ctx context.Context, urls []string, downloadDir string) int {
 	client := &http.Client{Timeout: 15 * time.Second}
 	var downloaded int
@@ -203,7 +205,7 @@ func (m *Module) downloadJS(ctx context.Context, urls []string, downloadDir stri
 
 func (m *Module) runTrufflehogFS(ctx context.Context, downloadDir, outPath string) {
 	if _, err := os.Stat(downloadDir); err != nil {
-		return // nothing downloaded, no point calling trufflehog
+		return // rien de téléchargé, pas la peine d'appeler trufflehog
 	}
 	result, err := m.run.Run(ctx, "trufflehog", []string{"filesystem", downloadDir, "--json"}, nil)
 	if err != nil {
@@ -215,9 +217,9 @@ func (m *Module) runTrufflehogFS(ctx context.Context, downloadDir, outPath strin
 	}
 }
 
-// forEachURL applies fn to each URL, bounded by ThreadsFor(Name), and returns
-// the non-empty outputs. Used by every per-URL branch of this module to avoid
-// repeating the pool logic.
+// forEachURL applique fn à chaque URL, borné par ThreadsFor(Name), et
+// renvoie les sorties non vides. Utilisé par toutes les branches per-URL de
+// ce module pour ne pas répéter la logique de pool à chaque fois.
 func (m *Module) forEachURL(ctx context.Context, urls []string, fn func(ctx context.Context, url string) string) []string {
 	threads := m.cfg.ThreadsFor(Name)
 	if threads <= 0 {

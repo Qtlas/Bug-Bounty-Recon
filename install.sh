@@ -93,6 +93,26 @@ pip_install() {
 	missing+=("$cmd"); err "$cmd (pipx/pip install failed, install manually)"
 }
 
+# cloud_enum is distributed only as a git repo (no PyPI package, no stable PATH
+# binary): clone it, install its requirements, and symlink a launcher onto PATH.
+install_cloud_enum() {
+	have cloud_enum && { ok "cloud_enum (already present)"; return; }
+	if ! have git; then missing+=(cloud_enum); err "cloud_enum (needs git; see https://github.com/initstring/cloud_enum)"; return; fi
+	local opt bin
+	opt="$(go env GOPATH)/opt/cloud_enum"; bin="$(go env GOPATH)/bin"
+	if [ -d "$opt/.git" ] || git clone --depth 1 https://github.com/initstring/cloud_enum "$opt" >/dev/null 2>&1; then
+		if [ -f "$opt/requirements.txt" ] && have pip3; then
+			pip3 install --user -r "$opt/requirements.txt" >/dev/null 2>&1 || info "cloud_enum: pip requirements failed, run by hand in $opt"
+		fi
+		if [ -f "$opt/cloud_enum.py" ]; then
+			chmod +x "$opt/cloud_enum.py" 2>/dev/null; mkdir -p "$bin"
+			ln -sf "$opt/cloud_enum.py" "$bin/cloud_enum"
+			have cloud_enum && { ok "cloud_enum (git clone + symlink into $bin)"; return; }
+		fi
+	fi
+	missing+=(cloud_enum); err "cloud_enum (clone/setup failed; install from https://github.com/initstring/cloud_enum)"
+}
+
 main() {
 	require_go
 	detect_pkg_manager
@@ -116,6 +136,7 @@ main() {
 	go_get mapcidr   github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest
 	go_get dnsx      github.com/projectdiscovery/dnsx/cmd/dnsx@latest
 	go_get metabigor github.com/j3ssie/metabigor@latest
+	go_get tlsx      github.com/projectdiscovery/tlsx/cmd/tlsx@latest
 
 	info "=== liveness and fingerprinting ==="
 	go_get httpx      github.com/projectdiscovery/httpx/cmd/httpx@latest
@@ -135,6 +156,7 @@ main() {
 	go_get katana      github.com/projectdiscovery/katana/cmd/katana@latest
 	pip_install waymore
 	pip_install dirsearch
+	pip_install arjun
 
 	info "=== JS / secret analysis ==="
 	go_get subjs      github.com/lc/subjs@latest
@@ -151,6 +173,10 @@ main() {
 
 	info "=== subdomain takeover ==="
 	go_get subzy github.com/PentestPad/subzy@latest
+
+	info "=== cloud asset discovery ==="
+	go_get s3scanner github.com/sa7mon/s3scanner@latest
+	install_cloud_enum
 
 	echo
 	if [ "$fail_count" -eq 0 ]; then

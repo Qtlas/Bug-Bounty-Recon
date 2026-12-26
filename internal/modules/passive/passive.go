@@ -1,6 +1,6 @@
-// Package passive implements passive subdomain enumeration. No active request
-// to the target: crt.sh (direct HTTP), subfinder, assetfinder, findomain, and
-// amass as an option (modules.deep_passive, since it is slow).
+// Package passive implémente M1 (passive_subdomain_enum), voir recon.md.
+// Aucune requête active vers la target : crt.sh (HTTP direct), subfinder,
+// assetfinder, findomain, et amass en option (scope.deep_passive, car lent).
 package passive
 
 import (
@@ -18,9 +18,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "passive"
@@ -36,8 +36,8 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn returns nil: this is an entry point of the pipeline, purely
-// passive, with no dependency on another module.
+// DependsOn renvoie nil : M1 est un point d'entrée du pipeline, purement
+// passif, aucune dépendance sur un autre module.
 func (m *Module) DependsOn() []string { return nil }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -45,11 +45,11 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("passive: domain is required")
 	}
 
-	// The 4-5 sources are independent (none consumes another's output), run in
-	// parallel rather than in sequence: the module's total time becomes the
-	// slowest source's, not their sum. Each goroutine writes into its own
-	// local map (no mutex needed); merging into `found` happens after
-	// g.Wait().
+	// Les 4-5 sources sont indépendantes (aucune ne consomme la sortie d'une
+	// autre), lancées en parallèle plutôt qu'en séquence : le temps total du
+	// module devient le temps de la source la plus lente, pas leur somme.
+	// Chaque goroutine écrit dans sa propre map locale (pas de mutex
+	// nécessaire), la fusion dans `found` se fait après g.Wait().
 	type source struct {
 		name string
 		fn   func(into map[string]struct{}) error
@@ -66,8 +66,8 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 			return m.runToolLines(ctx, "findomain", []string{"-t", in.Domain, "-q"}, into)
 		}},
 	}
-	// amass: only if modules.deep_passive is set, notoriously slow, out of the
-	// default run.
+	// amass : uniquement si scope.deep_passive est activé, notoirement
+	// lent, hors du run par défaut (voir recon.md, M1).
 	if m.cfg.Modules.DeepPassive {
 		sources = append(sources, source{"amass", func(into map[string]struct{}) error {
 			return m.runToolLines(ctx, "amass", []string{"enum", "-passive", "-d", in.Domain}, into)
@@ -114,8 +114,8 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// runToolLines executes an external binary and adds each non-empty line of
-// its output (lowercased) to the set `into`.
+// runToolLines exécute un binaire externe et ajoute chaque ligne non-vide
+// de sa sortie (normalisée en minuscules) dans l'ensemble `into`.
 func (m *Module) runToolLines(ctx context.Context, bin string, args []string, into map[string]struct{}) error {
 	result, err := m.run.Run(ctx, bin, args, nil)
 	if err != nil {
@@ -130,10 +130,10 @@ func (m *Module) runToolLines(ctx context.Context, bin string, args []string, in
 	return nil
 }
 
-// queryCrtSh queries crt.sh over direct HTTP (no external binary) and
-// extracts domain names from each certificate's name_value field. crt.sh
-// often fails transiently (rate-limit, overload), so we retry twice with a
-// small backoff before giving up on this source.
+// queryCrtSh interroge crt.sh en HTTP direct (pas de binaire externe) et
+// extrait les noms de domaine du champ name_value de chaque certificat.
+// crt.sh échoue souvent de façon transitoire (rate-limit, surcharge), on
+// retry 2 fois avec un léger backoff avant d'abandonner cette source.
 func queryCrtSh(ctx context.Context, domain string, into map[string]struct{}) error {
 	const maxAttempts = 3
 	var lastErr error
@@ -171,9 +171,10 @@ func queryCrtShOnce(ctx context.Context, domain string, into map[string]struct{}
 		return err
 	}
 
-	// crt.sh is notoriously flaky: under load it answers with an HTML error
-	// page (rate-limit, challenge) instead of the expected JSON. We detect
-	// that explicitly rather than let json.Unmarshal fail cryptically.
+	// crt.sh est notoirement capricieux : sous charge il répond avec une
+	// page HTML d'erreur (rate-limit, challenge Cloudflare) au lieu du
+	// JSON attendu. On le détecte explicitement plutôt que de laisser le
+	// json.Unmarshal échouer avec un message cryptique.
 	if resp.StatusCode != http.StatusOK {
 		snippet := string(body)
 		if len(snippet) > 200 {

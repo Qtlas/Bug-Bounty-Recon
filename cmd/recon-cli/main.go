@@ -1,7 +1,7 @@
-// recon-cli runs a recon module in isolation, or the full pipeline
-// concurrently (`scan`), without going through the MCP server — handy for
-// debugging. cmd/recon-cli and cmd/recon-mcp share 100% of the logic in
-// internal/.
+// recon-cli permet de lancer un module de recon isolément, ou le pipeline
+// complet en multithread (`scan`), sans passer par le serveur MCP, utile
+// pour débugger sans repasser par une conversation Claude.
+// cmd/recon-cli et cmd/recon-mcp partagent 100% de la logique dans internal/.
 package main
 
 import (
@@ -18,12 +18,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/pipeline"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
-	"github.com/Qtlas/BugBounty-recon/internal/state"
-	"github.com/Qtlas/BugBounty-recon/internal/target"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/pipeline"
+	"reconmcp/internal/runner"
+	"reconmcp/internal/state"
+	"reconmcp/internal/target"
 )
 
 func main() {
@@ -55,8 +55,8 @@ func main() {
 
 func usage() {
 	fmt.Printf(`recon-cli usage:
-  recon-cli run <module> --config recon.config.yaml [--domain example.com] [--subs-file subs_passive.txt]
-  recon-cli scan --config recon.config.yaml [--domain example.com] [--modules %s]
+  recon-cli run <module> --config recon.config.yaml [--domain example.com] [--subs-file subs_passive.txt] [-r 20]
+  recon-cli scan --config recon.config.yaml [--domain example.com] [--modules %s] [-r 20] [--no-canary]
   recon-cli quit --config recon.config.yaml
   recon-cli status --config recon.config.yaml
   recon-cli report --config recon.config.yaml
@@ -77,7 +77,8 @@ func cmdRun(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
 	domainOverride := fs.String("domain", "", "override scope.domain from config")
-	subsFile := fs.String("subs-file", "", "path to a subdomains file (defaults to <output_dir>/subs_passive.txt)")
+	subsFile := fs.String("subs-file", "", "path to a subdomains file (defaults to <output_dir>/subs_passive.txt, the M1 output)")
+	rps := addRPSFlag(fs)
 	if err := fs.Parse(args[1:]); err != nil {
 		os.Exit(1)
 	}
@@ -95,6 +96,7 @@ func cmdRun(args []string) {
 	if *domainOverride != "" {
 		cfg.Scope.Domain = *domainOverride
 	}
+	applyRPSFlag(cfg, *rps)
 
 	outputDir := filepath.Clean(cfg.OutputDir)
 	if *subsFile == "" {
@@ -108,14 +110,14 @@ func cmdRun(args []string) {
 		OutputDir: outputDir,
 	}
 
-	// Same execution path as the MCP handler (pipeline.RunOne records the
-	// result in st, success or failure). State is persisted even on failure,
-	// so `recon-cli status` shows a failed module rather than silently
-	// nothing, before exiting on fatal().
+	// Même chemin d'exécution que le handler MCP (pipeline.RunOne enregistre
+	// le résultat dans st, succès comme échec). L'état est persisté même en
+	// cas d'échec, pour que `recon-cli status` montre un module en échec
+	// plutôt que silencieusement absent, avant de quitter sur fatal().
 	st, stErr := state.Load(outputDir)
 	if stErr != nil {
-		// Unreadable state.json: run the module anyway in a throwaway
-		// (non-persisted) state rather than abandoning the run.
+		// state.json illisible : on exécute quand même le module dans un état
+		// jetable (non persisté), plutôt que d'abandonner le run.
 		warn("could not load state.json (continuing without recording state): %v", stErr)
 		st, _ = state.Load(os.TempDir())
 	}
@@ -128,8 +130,8 @@ func cmdRun(args []string) {
 	}
 
 	if errors.Is(runErr, modules.ErrNoInput) {
-		// Nothing to process (empty input): a no-op, not an error. Recorded
-		// "skipped" in state.json, exit 0.
+		// Rien à traiter (entrée vide) : no-op, pas une erreur. Enregistré
+		// "skipped" dans state.json, sortie 0.
 		fmt.Printf("skipped: %s\n", runErr)
 		return
 	}
@@ -139,16 +141,19 @@ func cmdRun(args []string) {
 	printOutput(out)
 }
 
-// cmdScan runs the full pipeline (or the subset in --modules) honoring
-// dependencies, with independent branches running concurrently. Ctrl+C or
-// `recon-cli quit` from another terminal stops it cleanly: the context is
-// canceled, in-flight external commands are killed, and modules not yet
-// started are marked "interrupted".
+// cmdScan lance le pipeline complet (ou le sous-ensemble de --modules) en
+// respectant les dépendances entre modules, plusieurs branches indépendantes
+// du DAG tournant en parallèle (3e niveau de parallélisme, voir
+// internal/pipeline). Ctrl+C ou `recon-cli quit` depuis un autre terminal
+// l'arrêtent proprement : le contexte s'annule, les commandes externes en
+// vol sont tuées, les modules pas encore démarrés sont marqués "interrupted".
 func cmdScan(args []string) {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
 	domainOverride := fs.String("domain", "", "override scope.domain from config")
 	modulesFlag := fs.String("modules", "", "comma-separated list of modules to run (default: all registered modules)")
+	rps := addRPSFlag(fs)
+	noCanary := fs.Bool("no-canary", false, "disable the apex 429 watchdog (blocking_detection.canary_enabled)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(1)
 	}
@@ -160,9 +165,17 @@ func cmdScan(args []string) {
 	if *domainOverride != "" {
 		cfg.Scope.Domain = *domainOverride
 	}
+	applyRPSFlag(cfg, *rps)
+	if *noCanary {
+		disabled := false
+		cfg.BlockingDetection.CanaryEnabled = &disabled
+	}
 	outputDir := filepath.Clean(cfg.OutputDir)
 
-	selected := pipeline.Names()
+	// Sélection par défaut = tous les modules sauf les opt-in désactivés
+	// (vhost/dirbrute/osintdork/paramdiscover). `--modules` force une liste
+	// explicite, opt-in compris.
+	selected := pipeline.DefaultScanModules(cfg)
 	if *modulesFlag != "" {
 		selected = strings.Split(*modulesFlag, ",")
 	}
@@ -175,6 +188,11 @@ func cmdScan(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Canari : sonde l'apex pendant tout le scan, réduit le débit puis
+	// abandonne (stop, même chemin que quit/Ctrl+C) si les 429 persistent.
+	cancelCanary := pipeline.StartCanary(ctx, cfg, stop)
+	defer cancelCanary()
 
 	st, err := state.Load(outputDir)
 	if err != nil {
@@ -199,14 +217,15 @@ func cmdScan(args []string) {
 	go readInteractiveCommands(cfg, outputDir, stop, done)
 
 	<-done
+	cancelCanary() // le scan est fini : le canari n'a plus de raison de sonder
 
 	if ctx.Err() != nil {
 		fmt.Println("\nScan interrupted. Re-run `recon-cli scan` to resume remaining modules, or `recon-cli status` to see what's left.")
 		return
 	}
-	// Serialize the report from the final state. Best-effort: a write failure
-	// must not mask an otherwise successful scan (warn-and-continue); the user
-	// still has state.json.
+	// Sérialise recon.json/functionality_map.json/findings.md depuis l'état
+	// final. Best-effort : un échec d'écriture ne doit pas masquer un scan
+	// par ailleurs réussi (warn-and-continue), l'utilisateur garde state.json.
 	if art, err := target.Write(cfg, st); err != nil {
 		warn("could not write recon report (scan results are still in state.json): %v", err)
 	} else {
@@ -215,9 +234,10 @@ func cmdScan(args []string) {
 	fmt.Println("\nScan finished. See `recon-cli status`.")
 }
 
-// cmdReport (re)generates the report files from the current state.json,
-// without re-running any module. Useful after an interrupted `scan`, or after
-// several standalone `run <module>`, to aggregate what has already run.
+// cmdReport (re)génère recon.json/functionality_map.json/findings.md à partir
+// du state.json courant, sans relancer de module. Utile après un `scan`
+// interrompu, ou après plusieurs `run <module>` isolés, pour agréger ce qui
+// a déjà tourné.
 func cmdReport(args []string) {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
@@ -242,16 +262,17 @@ func cmdReport(args []string) {
 	fmt.Printf("Report written:\n  %s\n  %s\n  %s\n", art.Recon, art.FunctionalityMap, art.Findings)
 }
 
-// readInteractiveCommands reads stdin line by line while a scan runs, so
-// `status`/`quit` can be typed in the same terminal instead of opening a
-// second shell. `stop` is the stop() of signal.NotifyContext: calling it
-// cancels the same context as a Ctrl+C or a `recon-cli quit` from another
-// terminal, i.e. the same clean-shutdown path. Returns when `done` closes
-// (scan finished) or stdin reaches EOF (e.g. scan launched with no terminal
-// attached).
+// readInteractiveCommands lit stdin ligne par ligne pendant qu'un scan
+// tourne, pour taper `status`/`quit` directement dans le même terminal
+// plutôt que de devoir ouvrir un second shell. `stop` est le stop() de
+// signal.NotifyContext : l'appeler annule le même contexte qu'un Ctrl+C ou
+// un `recon-cli quit` reçu depuis un autre terminal, donc le même chemin
+// d'arrêt propre. Se termine tout seul quand `done` se ferme (scan fini)
+// ou quand stdin atteint EOF (ex. scan lancé sans terminal attaché).
 func readInteractiveCommands(cfg *config.Config, outputDir string, stop context.CancelFunc, done <-chan struct{}) {
-	// The prompt only makes sense on an interactive terminal: if stdin is a
-	// pipe/file (nohup, detached tmux...), print nothing so logs stay clean.
+	// Le prompt n'a de sens que sur un terminal interactif : si stdin est un
+	// pipe/fichier (nohup, tmux détaché...), on n'affiche rien pour ne pas
+	// polluer les logs.
 	interactive := false
 	if fi, err := os.Stdin.Stat(); err == nil {
 		interactive = fi.Mode()&os.ModeCharDevice != 0
@@ -287,8 +308,8 @@ func readInteractiveCommands(cfg *config.Config, outputDir string, stop context.
 	}
 }
 
-// cmdQuit cleanly stops the `recon-cli scan` currently running for this
-// target, if any (see internal/pipeline.Quit).
+// cmdQuit arrête proprement le `recon-cli scan` en cours pour cette target,
+// s'il y en a un (voir internal/pipeline.Quit).
 func cmdQuit(args []string) {
 	fs := flag.NewFlagSet("quit", flag.ExitOnError)
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
@@ -308,10 +329,10 @@ func cmdQuit(args []string) {
 	fmt.Println("stop signal sent, the scan will finish its current step and exit")
 }
 
-// cmdStatus shows, for the target of the given config, whether a scan is
-// currently running (via the lock), which modules have already run (with
-// their result) and which remain, by comparing state.json to the full
-// roadmap (state.Roadmap).
+// cmdStatus affiche, pour la target de la config donnée, si un scan tourne
+// actuellement (via le verrou de internal/pipeline), les modules déjà
+// exécutés (avec leur résultat) et ceux qui restent, en comparant
+// state.json au roadmap complet de RECON.md (state.Roadmap).
 func cmdStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	configPath := fs.String("config", "recon.config.yaml", "path to config file")
@@ -326,44 +347,76 @@ func cmdStatus(args []string) {
 	printStatus(cfg, filepath.Clean(cfg.OutputDir))
 }
 
-// printStatus is the display logic shared between `recon-cli status` (from
-// another terminal) and the interactive `status` command typed inside a
-// running `recon-cli scan` (see cmdScan).
+// printStatus est la logique d'affichage partagée entre `recon-cli status`
+// (invoqué depuis un autre terminal) et la commande interactive `status`
+// tapée directement dans le terminal d'un `recon-cli scan` en cours (voir
+// cmdScan).
 func printStatus(cfg *config.Config, outputDir string) {
-	fmt.Printf("Target: %s\n", cfg.Scope.Domain)
-	fmt.Printf("Output dir: %s\n", outputDir)
+	// Bandeau : en multi-process, la sortie en direct des modules (stream
+	// httpx/dnsx/metabigor sur stderr) s'entrelace avec ce rapport. Les
+	// délimiteurs rendent le bloc status repérable d'un coup d'œil dans le
+	// défilement du terminal.
+	const bar = "──────────────────────────────────────────────────────────"
+	fmt.Println(bar)
+	fmt.Printf("STATUS  %s   (%s)\n", cfg.Scope.Domain, outputDir)
 
 	if info, running := pipeline.Status(outputDir); running {
-		fmt.Printf("Scan: RUNNING (pid %d, started %s, elapsed %s)\n\n", info.PID, info.StartedAt.Format("2006-01-02 15:04:05"), time.Since(info.StartedAt).Round(time.Second))
+		fmt.Printf("Scan: RUNNING (pid %d, elapsed %s, started %s)\n", info.PID, time.Since(info.StartedAt).Round(time.Second), info.StartedAt.Format("15:04:05"))
 	} else {
 		fmt.Println("Scan: idle")
-		fmt.Println()
 	}
 
 	st, err := state.Load(outputDir)
 	if err != nil {
 		warn("could not load state.json: %v", err)
+		fmt.Println(bar)
 		return
 	}
 
+	// Comptes par statut + modules jamais lancés : une ligne de synthèse
+	// lisible même quand beaucoup de modules tournent en parallèle.
+	var done, failed, skipped, interrupted, running, notStarted int
+	for _, r := range state.Roadmap {
+		e, ok := st.Entries[r.Module]
+		if !ok {
+			notStarted++
+			continue
+		}
+		switch e.Status {
+		case state.StatusDone:
+			done++
+		case state.StatusFailed:
+			failed++
+		case state.StatusSkipped:
+			skipped++
+		case state.StatusInterrupted:
+			interrupted++
+		case state.StatusRunning:
+			running++
+		}
+	}
+	fmt.Printf("Modules: %d running · %d done · %d skipped · %d failed · %d interrupted · %d not started\n",
+		running, done, skipped, failed, interrupted, notStarted)
+	fmt.Println(bar)
+
 	fmt.Println("Done / in progress:")
 	anyDone := false
-	running := 0
 	for _, r := range state.Roadmap {
 		e, ok := st.Entries[r.Module]
 		if !ok {
 			continue
 		}
 		anyDone = true
-		if e.Status == state.StatusRunning {
-			running++
-		}
 		mark := statusMark(e.Status)
-		ts := e.FinishedAt
+		// Pour un module en cours : temps écoulé depuis son démarrage (repère
+		// un module anormalement long/bloqué). Sinon : heure de fin.
+		var when string
 		if e.Status == state.StatusRunning {
-			ts = e.StartedAt
+			when = "running " + time.Since(e.StartedAt).Round(time.Second).String()
+		} else {
+			when = e.FinishedAt.Format("15:04:05")
 		}
-		fmt.Printf("  [%-4s] %-5s %-14s %s  %s\n", mark, r.ID, r.Module, ts.Format("2006-01-02 15:04:05"), e.Summary)
+		fmt.Printf("  [%-4s] %-5s %-14s %-16s %s\n", mark, r.ID, r.Module, when, e.Summary)
 		if e.Status == state.StatusFailed || e.Status == state.StatusInterrupted {
 			fmt.Printf("           %s\n", e.Error)
 		}
@@ -372,9 +425,9 @@ func printStatus(cfg *config.Config, outputDir string) {
 		fmt.Println("  (none yet)")
 	}
 
-	// "Not started yet" = modules with no entry in state.json (never run), to
-	// distinguish from modules still in progress ([RUN] above): a running
-	// module already has an entry, so it is not "remaining".
+	// "Not started yet" = modules sans entrée dans state.json (jamais lancés),
+	// à distinguer des modules encore en cours ([RUN] ci-dessus) : un module
+	// qui tourne a déjà une entrée, il n'est donc pas "remaining".
 	fmt.Println("\nNot started yet:")
 	anyRemaining := false
 	for _, r := range state.Roadmap {
@@ -390,11 +443,12 @@ func printStatus(cfg *config.Config, outputDir string) {
 	}
 	if !anyRemaining {
 		if running > 0 {
-			fmt.Printf("  (all modules started; %d still in progress)\n", running)
+			fmt.Printf("  (tous les modules sont lancés ; %d encore en cours)\n", running)
 		} else {
 			fmt.Println("  (nothing left in the current roadmap)")
 		}
 	}
+	fmt.Println(bar)
 }
 
 func statusMark(s state.Status) string {
@@ -414,31 +468,36 @@ func statusMark(s state.Status) string {
 	}
 }
 
-// cmdDoctor lists the external binaries required by the wired modules and
-// reports which are missing from PATH.
+// cmdDoctor liste les binaires externes requis par les modules déjà câblés
+// et indique lesquels manquent sur le PATH, à étendre au fur et à mesure
+// qu'on ajoute des modules.
 func cmdDoctor() {
 	tools := []string{
-		"subfinder", "assetfinder", "findomain", "amass", // passive
-		"massdns", "puredns", "gotator", "ffuf", // activebrute
-		"asnmap", "mapcidr", "dnsx", "metabigor", // infra
-		"httpx", "whatweb", "webanalyze", "gowitness", // alive
-		"originiphunter", "analyticsrelationships", // originip (favup: see tool_paths.favup)
-		// vhost (hosthunter: see tool_paths.hosthunter, ffuf already listed)
-		"waybackurls", "waymore", "gau", "katana", // urldiscovery
-		"subjs", "jsleak", "trufflehog", // jsanalysis (lazyegg: see tool_paths.lazyegg)
-		"dirsearch", "bfac", "feroxbuster", // dirbrute (feroxbuster optional, modules.fast_dirbrute)
-		// githubintel: gitleaks + GitDorker/metafinder/git-wild-hunt (PATH commands), trufflehog already listed
+		"subfinder", "assetfinder", "findomain", "amass", // M1
+		"massdns", "puredns", "gotator", "ffuf", // M2
+		"asnmap", "mapcidr", "dnsx", "metabigor", // M3
+		"tlsx",                                        // M12 (SAN/CN des certs TLS)
+		"httpx", "whatweb", "webanalyze", "gowitness", // M5
+		"originiphunter", "analyticsrelationships", // M4 (favUp: voir tool_paths.favup)
+		// M6 (hosthunter: voir tool_paths.hosthunter, ffuf déjà listé)
+		"waybackurls", "waymore", "gau", "katana", // M7
+		"subjs", "jsleak", "trufflehog", // M8 (lazyegg: voir tool_paths.lazyegg)
+		"dirsearch", "bfac", "feroxbuster", // M9 (feroxbuster optionnel, modules.fast_dirbrute)
+		// M10 : gitleaks + GitDorker/metafinder/git-wild-hunt (commandes PATH), trufflehog déjà listé
 		"gitleaks", "gitdorker", "metafinder", "git-wild-hunt",
-		"naabu", "nmap", // portscan
-		"subzy",   // takeover (dnsx already listed)
-		"python3", // required by modules that invoke a script via tool_paths
+		"s3scanner", "cloud_enum", // M14 (buckets cloud)
+		"naabu", "nmap", // M11
+		"subzy",   // M13 (dnsx déjà listé)
+		"arjun",   // M15 (découverte de paramètres)
+		"python3", // requis par les modules qui invoquent un script via tool_paths (favUp/hosthunter/lazyegg)
 	}
-	// A few tools have a binary whose casing/name varies by fork or by what
-	// `go install` produces: accept any known variant present on PATH.
+	// Quelques outils ont un binaire dont la casse/le nom varie selon le fork
+	// ou ce que `go install` produit : on accepte n'importe quelle variante
+	// connue présente sur le PATH.
 	variants := map[string][]string{
-		"analyticsrelationships": {"analyticsrelationships", "AnalyticsRelationships"},
-		"gitdorker":              {"gitdorker", "GitDorker"},
-		"git-wild-hunt":          {"git-wild-hunt", "gitwildhunt"},
+		"analyticsrelationships": {"analyticsrelationships", "AnalyticsRelationships"}, // M4
+		"gitdorker":              {"gitdorker", "GitDorker"},                           // M10
+		"git-wild-hunt":          {"git-wild-hunt", "gitwildhunt"},                     // M10
 	}
 	for _, t := range tools {
 		ok := runner.EnsureInstalled(t) == nil
@@ -453,10 +512,10 @@ func cmdDoctor() {
 	}
 }
 
-// cmdVersion prints the git revision and build state, read from the build
-// info `go build` embeds by default from a git repository. Lets you check at
-// a glance that you are not running a stale binary. "unknown" if built
-// outside a repo or with -buildvcs=false.
+// cmdVersion imprime la révision git + l'état du build, lus dans les infos de
+// build que `go build` embarque par défaut depuis un dépôt git (vcs.revision,
+// vcs.modified). Permet de vérifier d'un coup d'œil qu'on ne lance pas un
+// binaire périmé. "unknown" si compilé hors dépôt ou avec -buildvcs=false.
 func cmdVersion() {
 	rev, when, dirty := "unknown", "", ""
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -468,18 +527,36 @@ func cmdVersion() {
 				when = s.Value
 			case "vcs.modified":
 				if s.Value == "true" {
-					dirty = " (modified locally, uncommitted)"
+					dirty = " (modifié localement, non commité)"
 				}
 			}
 		}
 		fmt.Printf("recon-cli commit %s%s\n", rev, dirty)
 		if when != "" {
-			fmt.Printf("  committed at %s\n", when)
+			fmt.Printf("  committé le %s\n", when)
 		}
-		fmt.Printf("  built with %s\n", info.GoVersion)
+		fmt.Printf("  compilé avec %s\n", info.GoVersion)
 		return
 	}
 	fmt.Printf("recon-cli commit %s\n", rev)
+}
+
+// addRPSFlag enregistre le plafond global de requêtes/seconde sous ses deux
+// noms (`-r` et `--rps`, même variable), avec -1 comme sentinelle « non
+// fourni » pour distinguer de 0 (explicitement illimité). Voir applyRPSFlag.
+func addRPSFlag(fs *flag.FlagSet) *int {
+	var rps int
+	fs.IntVar(&rps, "rps", -1, "global requests/second cap sent to every tool (overrides default_rps; 0 = unlimited)")
+	fs.IntVar(&rps, "r", -1, "alias for --rps")
+	return &rps
+}
+
+// applyRPSFlag écrase default_rps avec la valeur du flag si elle a été fournie
+// (>= 0). Une valeur négative = flag absent, la config n'est pas touchée.
+func applyRPSFlag(cfg *config.Config, rps int) {
+	if rps >= 0 {
+		cfg.SetDefaultRPS(rps)
+	}
 }
 
 func fatal(err error) {

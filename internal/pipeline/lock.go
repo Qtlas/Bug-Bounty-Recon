@@ -11,10 +11,10 @@ import (
 
 const lockFileName = "scan.lock"
 
-// LockInfo describes the active scan for a target: which process (pid),
-// started when, with which modules. Persisted as JSON in
-// <output_dir>/scan.lock while a scan runs, so that quit/status launched from
-// another terminal can find it.
+// LockInfo décrit le scan actif sur une target : quel process (pid), lancé
+// quand, avec quels modules. Persisté en JSON dans <output_dir>/scan.lock
+// le temps que `recon-cli scan` tourne, pour que `quit`/`status` lancés
+// depuis un autre terminal puissent le retrouver.
 type LockInfo struct {
 	PID       int       `json:"pid"`
 	StartedAt time.Time `json:"started_at"`
@@ -23,9 +23,9 @@ type LockInfo struct {
 
 func lockPath(outputDir string) string { return filepath.Join(outputDir, lockFileName) }
 
-// AcquireLock creates the lock file for outputDir, and fails if a scan is
-// already running for this target (a live process behind an existing lock).
-// The caller must call release() once the scan is done (defer).
+// AcquireLock crée le fichier de verrou pour outputDir, et échoue si un scan
+// tourne déjà pour cette target (process vivant derrière un verrou existant).
+// L'appelant doit appeler release() une fois le scan terminé (defer).
 func AcquireLock(outputDir string, mods []string) (release func(), err error) {
 	if info, running := Status(outputDir); running {
 		return nil, fmt.Errorf("a scan is already running for this target (pid %d, started %s) — use `recon-cli quit` to stop it first",
@@ -56,8 +56,8 @@ func readLock(outputDir string) (LockInfo, error) {
 	return info, err
 }
 
-// processAlive checks that a pid maps to a live process without sending it a
-// real signal (signal 0 = presence test only, POSIX).
+// processAlive vérifie qu'un pid correspond à un process vivant, sans lui
+// envoyer de vrai signal (signal 0 = test de présence uniquement, POSIX).
 func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -69,9 +69,9 @@ func processAlive(pid int) bool {
 	return proc.Signal(syscall.Signal(0)) == nil
 }
 
-// Status returns the lock info for outputDir and whether the process holding
-// it is still alive (an orphan lock, e.g. after a kill -9, yields
-// running=false).
+// Status renvoie les infos du verrou pour outputDir et si le process qui le
+// détient est toujours vivant (un verrou orphelin, ex. après un kill -9,
+// laisse running=false).
 func Status(outputDir string) (info LockInfo, running bool) {
 	info, err := readLock(outputDir)
 	if err != nil {
@@ -80,9 +80,10 @@ func Status(outputDir string) (info LockInfo, running bool) {
 	return info, processAlive(info.PID)
 }
 
-// Quit sends SIGTERM to the process holding the lock for outputDir: the
-// running scan cancels its context, lets in-flight external commands be
-// killed cleanly, marks remaining modules "interrupted", and exits.
+// Quit envoie SIGTERM au process qui détient le verrou pour outputDir : le
+// `recon-cli scan` en cours annule son contexte, laisse les commandes
+// externes en vol se faire tuer proprement, marque les modules restants
+// "interrupted", et sort.
 func Quit(outputDir string) error {
 	info, running := Status(outputDir)
 	if !running {

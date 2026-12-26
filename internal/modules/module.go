@@ -1,6 +1,7 @@
-// Package modules defines the contract every recon module implements. The
-// orchestrator (internal/pipeline) builds the dependency graph solely from
-// DependsOn(), so adding a module never requires touching the scheduler.
+// Package modules définit le contrat commun à tous les modules de recon
+// (M1..M13, MA, MB). L'orchestrateur (internal/pipeline, à venir) construit
+// le graphe de dépendances de recon.md uniquement à partir de DependsOn(),
+// donc ajouter un module ne demande jamais de toucher au scheduler.
 package modules
 
 import (
@@ -9,36 +10,37 @@ import (
 	"fmt"
 )
 
-// ErrNoInput signals that a module has nothing to process because its input
-// file is absent or empty — typically an upstream module succeeded but
-// produced no results. This is not a failure: the state record marks it
-// "skipped" rather than "failed", and the pipeline treats it as a successful
-// no-op with respect to dependencies (its dependents still run and decide for
-// themselves whether to skip on empty input, instead of being reported as a
-// failed dependency). Distinct from a real failure (a tool crash, malformed
-// output).
+// ErrNoInput signale qu'un module n'a rien à traiter parce que son fichier
+// d'entrée est absent ou vide — typiquement un module amont a réussi mais
+// n'a rien produit (infra sans clé PDCP = 0 IP, alive sans httpx = 0 host).
+// Ce n'est pas un échec : l'enregistrement d'état le marque "skipped" plutôt
+// que "failed", et le pipeline le traite comme un no-op réussi vis-à-vis des
+// dépendances (ses dépendants tournent et décident eux-mêmes de skipper sur
+// une entrée vide, plutôt que d'être marqués "dépendance en échec"). À
+// distinguer d'une vraie panne (binaire qui crashe, sortie malformée).
 var ErrNoInput = errors.New("no input to process")
 
-// NoInput wraps ErrNoInput with a readable reason while remaining detectable
-// via errors.Is(err, ErrNoInput).
+// NoInput enveloppe ErrNoInput avec une raison lisible, tout en restant
+// détectable via errors.Is(err, ErrNoInput).
 func NoInput(reason string) error {
 	return fmt.Errorf("%w: %s", ErrNoInput, reason)
 }
 
-// Input holds the data a module may consume. A module reads only the fields
-// it needs (for example, the passive module uses only Domain).
+// Input regroupe les données qu'un module peut consommer. Un module ne lit
+// que les champs dont il a besoin (ex. M1 n'utilise que Domain).
 type Input struct {
 	Domain    string
 	OrgName   string
-	SubsFile  string // path to a subdomains file, for modules that consume one
+	SubsFile  string // chemin vers un fichier de sous-domaines, pour les modules qui en consomment un
 	OutputDir string
 }
 
-// Output is what a module produces: the files written to disk, plus a short
-// summary for surfaces that must not receive the full raw content (for
-// example, an MCP tool over a module that can emit thousands of lines).
+// Output est ce qu'un module produit : les fichiers écrits sur disque, plus
+// un résumé court destiné aux surfaces qui ne doivent pas recevoir le
+// contenu brut complet (ex. un tool MCP sur M7 qui peut générer des
+// milliers de lignes d'URLs).
 type Output struct {
-	Files   map[string]string // logical name -> path of the written file
+	Files   map[string]string // nom logique -> chemin du fichier écrit
 	Summary string
 	Count   int
 }

@@ -26,10 +26,15 @@ rate_limits:
 
 blocking_detection:
   max_consecutive_403: 15
-  max_consecutive_429: 5
+  max_consecutive_429: 5              # also the apex-canary and httpx (M5) aggregate threshold
   on_trigger: pause_and_reduce        # pause_and_reduce | abort | alert_only
   pause_seconds: 60
-  reduce_factor: 0.5
+  reduce_factor: 0.5                  # a trigger multiplies the shared rate by this (later modules), floor 1 rps
+  # Canary: a goroutine runs for the whole `scan`, probing the apex (scope.domain);
+  # on repeated 429s it lowers the rate of not-yet-started modules, then aborts.
+  canary_enabled: true                # also toggleable with the CLI flag --no-canary
+  canary_interval_seconds: 30         # delay between two apex probes
+  canary_max_reductions: 3            # still blocked after N reductions -> abort
 
 api_keys:
   github_token: ""                    # GitHub source intel
@@ -37,9 +42,16 @@ api_keys:
   pdcp_api_key: ""                    # ProjectDiscovery Cloud (free), used by asnmap
 
 modules:
-  deep_passive: false                 # add slower passive sources
-  full_ports: false                   # full 65535-port scan instead of top ports
-  fast_dirbrute: false                # per-host fast directory bruteforce
+  deep_passive: false                 # M1: add amass on top of subfinder/findomain
+  full_ports: false                   # M11: full 65535-port scan instead of top ports
+  fast_dirbrute: false                # M9: feroxbuster per host instead of dirsearch
+  extra_url_sources: false            # M7: add waybackurls+gau+katana to waymore (more coverage, more noise/429)
+  # Opt-in modules: excluded from the default `scan` (noisy/fragile/429-prone),
+  # enable them here. `run <module>` always launches them on demand.
+  vhost: false                        # M6:  ffuf Host-header fuzzing per IP
+  dirbrute: false                     # M9:  directory bruteforce
+  osintdork: false                    # MB:  dorking via DuckDuckGo HTML
+  paramdiscover: false                # M15: arjun hidden-parameter discovery
 
 tool_paths:
   # Absolute paths (or ~/… / $VAR). Empty = that step is skipped.

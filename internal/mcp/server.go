@@ -1,12 +1,13 @@
-// Package mcp exposes the recon modules as MCP tools (stdio transport). It is
-// a thin transport layer: no handler holds business logic, each one reloads
-// the config and reuses exactly the same execution path as recon-cli
-// (pipeline.RunOne / pipeline.Run, internal/state, internal/target). CLI and
-// MCP server share 100% of the code.
+// Package mcp expose les modules de recon comme tools MCP (transport stdio),
+// conformément à RECON.md. C'est une couche de transport fine : aucun handler
+// ne contient de logique métier, chacun recharge la config et réutilise
+// exactement le même chemin d'exécution que recon-cli (pipeline.RunOne /
+// pipeline.Run, internal/state, internal/target). Décision actée dans
+// RECON.md : "CLI et MCP server partagent 100% du code".
 //
-// Each handler returns a structured summary (status, counter, a sample via
-// the files, paths) and never the full raw output — a module can emit
-// thousands of lines that would flood the context.
+// Chaque handler renvoie un résumé structuré (statut, compteur, échantillon
+// via les fichiers, chemins) et jamais l'output brut complet — un module
+// comme M7 peut produire des milliers de lignes qui satureraient le contexte.
 package mcp
 
 import (
@@ -16,26 +17,27 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/pipeline"
-	"github.com/Qtlas/BugBounty-recon/internal/state"
-	"github.com/Qtlas/BugBounty-recon/internal/target"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/pipeline"
+	"reconmcp/internal/state"
+	"reconmcp/internal/target"
 )
 
 const serverName = "recon-mcp"
 
-// ModuleParams is the common input to the per-module tools. As for the CLI,
-// the config is a YAML file edited once per target, with an optional
-// domain/subs-file override at call time.
+// ModuleParams est l'entrée commune aux tools "un par module". Comme pour le
+// CLI, la config est un fichier YAML édité une fois par target, avec override
+// ponctuel du domaine/subs-file au moment de l'appel.
 type ModuleParams struct {
-	Config   string `json:"config,omitempty" jsonschema:"path to recon.config.yaml (default: recon.config.yaml)"`
-	Domain   string `json:"domain,omitempty" jsonschema:"override of scope.domain read from the config"`
-	SubsFile string `json:"subs_file,omitempty" jsonschema:"path to a subdomains file (default: <output_dir>/subs_passive.txt)"`
+	Config   string `json:"config,omitempty" jsonschema:"chemin vers recon.config.yaml (défaut: recon.config.yaml)"`
+	Domain   string `json:"domain,omitempty" jsonschema:"override de scope.domain lu dans la config"`
+	SubsFile string `json:"subs_file,omitempty" jsonschema:"chemin d'un fichier de sous-domaines (défaut: <output_dir>/subs_passive.txt)"`
+	RPS      *int   `json:"rps,omitempty" jsonschema:"plafond global de requêtes/seconde transmis à chaque outil (override de default_rps; 0 = illimité)"`
 }
 
-// ModuleResult is the summary returned by a module tool: never the raw
-// content, only status + counter + paths of the produced files.
+// ModuleResult est le résumé renvoyé par un tool de module : jamais le
+// contenu brut, seulement statut + compteur + chemins des fichiers produits.
 type ModuleResult struct {
 	Module  string            `json:"module"`
 	Status  string            `json:"status"` // done | failed
@@ -44,31 +46,33 @@ type ModuleResult struct {
 	Files   map[string]string `json:"files,omitempty"`
 }
 
-// ConfigParams is the input to tools that do not target a specific module
-// (status, report, scan without a selection).
+// ConfigParams est l'entrée des tools qui ne ciblent pas un module précis
+// (status, report, scan sans sélection).
 type ConfigParams struct {
-	Config string `json:"config,omitempty" jsonschema:"path to recon.config.yaml (default: recon.config.yaml)"`
-	Domain string `json:"domain,omitempty" jsonschema:"override of scope.domain read from the config"`
+	Config string `json:"config,omitempty" jsonschema:"chemin vers recon.config.yaml (défaut: recon.config.yaml)"`
+	Domain string `json:"domain,omitempty" jsonschema:"override de scope.domain lu dans la config"`
 }
 
-// ScanParams adds module selection to ConfigParams.
+// ScanParams ajoute la sélection de modules à ConfigParams.
 type ScanParams struct {
-	Config  string   `json:"config,omitempty" jsonschema:"path to recon.config.yaml (default: recon.config.yaml)"`
-	Domain  string   `json:"domain,omitempty" jsonschema:"override of scope.domain read from the config"`
-	Modules []string `json:"modules,omitempty" jsonschema:"subset of modules to run (default: all wired modules)"`
+	Config   string   `json:"config,omitempty" jsonschema:"chemin vers recon.config.yaml (défaut: recon.config.yaml)"`
+	Domain   string   `json:"domain,omitempty" jsonschema:"override de scope.domain lu dans la config"`
+	Modules  []string `json:"modules,omitempty" jsonschema:"sous-ensemble de modules à lancer (défaut: tous les modules câblés)"`
+	RPS      *int     `json:"rps,omitempty" jsonschema:"plafond global de requêtes/seconde transmis à chaque outil (override de default_rps; 0 = illimité)"`
+	NoCanary bool     `json:"no_canary,omitempty" jsonschema:"désactive le canari 429 qui sonde l'apex pendant le scan"`
 }
 
-// ModuleStatus is the state of a module in a report/status.
+// ModuleStatus est l'état d'un module dans un rapport/statut.
 type ModuleStatus struct {
 	ID      string `json:"id"`     // M1, M3, MB...
-	Module  string `json:"module"` // technical name
+	Module  string `json:"module"` // nom technique
 	Status  string `json:"status"` // done | failed | running | interrupted | pending
 	Summary string `json:"summary,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 
-// Assets mirrors target.Assets (a flat type for a clean MCP output schema,
-// without depending on the internal types).
+// Assets reprend les compteurs transverses de target.Assets (type plat pour
+// un schéma de sortie MCP propre, sans dépendre des types internes).
 type Assets struct {
 	Subdomains         int `json:"subdomains"`
 	AliveHosts         int `json:"alive_hosts"`
@@ -100,8 +104,8 @@ type ScanResult struct {
 	Report      ReportResult   `json:"report"`
 }
 
-// NewServer builds the recon-mcp server: one `recon_<module>` tool per wired
-// module, plus `recon_scan`, `recon_status` and `recon_report`.
+// NewServer construit le serveur recon-mcp : un tool `recon_<module>` par
+// module câblé, plus `recon_scan`, `recon_status` et `recon_report`.
 func NewServer(version string) *sdk.Server {
 	s := sdk.NewServer(&sdk.Implementation{Name: serverName, Version: version}, nil)
 
@@ -109,28 +113,28 @@ func NewServer(version string) *sdk.Server {
 		name := name
 		sdk.AddTool(s, &sdk.Tool{
 			Name:        "recon_" + name,
-			Description: fmt.Sprintf("Run the recon module %q against the config target and return a summary (status, counter, produced files), not the raw content.", name),
+			Description: fmt.Sprintf("Lance le module de recon %q sur la target de la config et renvoie un résumé (statut, compteur, fichiers produits), pas le contenu brut.", name),
 		}, moduleHandler(name))
 	}
 
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "recon_scan",
-		Description: "Run the full recon pipeline (or the subset in `modules`) honoring dependencies, then write the report. Blocks until the scan finishes.",
+		Description: "Lance le pipeline de recon complet (ou le sous-ensemble `modules`) en respectant les dépendances, puis écrit le rapport. Appel bloquant jusqu'à la fin du scan.",
 	}, scanHandler)
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "recon_status",
-		Description: "Recon state for the config target: whether a scan is running, the status of each module, asset counters. Runs nothing.",
+		Description: "État de la recon pour la target de la config : scan en cours ou non, statut de chaque module, compteurs d'actifs. Ne lance rien.",
 	}, statusHandler)
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "recon_report",
-		Description: "(Re)generate recon.json / functionality_map.json / findings.md from the current state, without re-running any module, and return their paths + counters.",
+		Description: "(Re)génère recon.json / functionality_map.json / findings.md depuis l'état courant, sans relancer de module, et renvoie leurs chemins + compteurs.",
 	}, reportHandler)
 
 	return s
 }
 
-// loadConfig reloads the config and applies the domain override, like the
-// CLI. Also returns the cleaned output_dir.
+// loadConfig recharge la config et applique l'override de domaine, comme le
+// CLI. Renvoie aussi l'output_dir nettoyé.
 func loadConfig(path, domainOverride string) (*config.Config, string, error) {
 	if path == "" {
 		path = "recon.config.yaml"
@@ -151,6 +155,7 @@ func moduleHandler(name string) sdk.ToolHandlerFor[ModuleParams, ModuleResult] {
 		if err != nil {
 			return nil, ModuleResult{}, err
 		}
+		applyRPS(cfg, p.RPS)
 		subs := p.SubsFile
 		if subs == "" {
 			subs = filepath.Join(outputDir, "subs_passive.txt")
@@ -173,8 +178,8 @@ func moduleHandler(name string) sdk.ToolHandlerFor[ModuleParams, ModuleResult] {
 
 		res := ModuleResult{Module: name, Status: "done", Summary: out.Summary, Count: out.Count, Files: out.Files}
 		if runErr != nil {
-			// A module failure is a valid result (warn-and-continue), not a
-			// protocol error: the client gets the status and the reason.
+			// Échec de module = résultat valide (warn-and-continue), pas une
+			// erreur de protocole : le client reçoit le statut et la raison.
 			res.Status = "failed"
 			res.Summary = runErr.Error()
 		}
@@ -187,9 +192,14 @@ func scanHandler(ctx context.Context, _ *sdk.CallToolRequest, p ScanParams) (*sd
 	if err != nil {
 		return nil, ScanResult{}, err
 	}
+	applyRPS(cfg, p.RPS)
+	if p.NoCanary {
+		disabled := false
+		cfg.BlockingDetection.CanaryEnabled = &disabled
+	}
 	selected := p.Modules
 	if len(selected) == 0 {
-		selected = pipeline.Names()
+		selected = pipeline.DefaultScanModules(cfg)
 	}
 
 	release, err := pipeline.AcquireLock(outputDir, selected)
@@ -209,15 +219,33 @@ func scanHandler(ctx context.Context, _ *sdk.CallToolRequest, p ScanParams) (*sd
 		OutputDir: outputDir,
 	}
 
-	pipeline.Run(ctx, cfg, in, selected, st)
+	// Contexte annulable propre au scan : le canari (onAbort = cancelScan)
+	// peut l'arrêter sur 429 persistants, exactement comme le CLI. Même
+	// helper partagé pipeline.StartCanary (parité CLI/MCP).
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	cancelCanary := pipeline.StartCanary(scanCtx, cfg, cancelScan)
+	defer cancelCanary()
+
+	pipeline.Run(scanCtx, cfg, in, selected, st)
+	cancelCanary()
 
 	report := writeReport(cfg, st)
 	return nil, ScanResult{
 		Target:      cfg.Scope.Domain,
-		Interrupted: ctx.Err() != nil,
+		Interrupted: scanCtx.Err() != nil,
 		Modules:     moduleStatuses(cfg, st),
 		Report:      report,
 	}, nil
+}
+
+// applyRPS écrase default_rps avec la valeur fournie par l'appel MCP, si
+// présente (pointeur non nil). Nil = paramètre absent, la config n'est pas
+// touchée. Symétrique du flag CLI `-r`/`--rps` (voir cmd/recon-cli).
+func applyRPS(cfg *config.Config, rps *int) {
+	if rps != nil && *rps >= 0 {
+		cfg.SetDefaultRPS(*rps)
+	}
 }
 
 func statusHandler(_ context.Context, _ *sdk.CallToolRequest, p ConfigParams) (*sdk.CallToolResult, StatusResult, error) {
@@ -251,9 +279,9 @@ func reportHandler(_ context.Context, _ *sdk.CallToolRequest, p ConfigParams) (*
 	return nil, writeReport(cfg, st), nil
 }
 
-// writeReport serializes the 3 files and returns the MCP ReportResult. On a
-// write failure it still returns the counters (warn-and-continue): the paths
-// stay filled, and the state is in state.json anyway.
+// writeReport sérialise les 3 fichiers et renvoie le ReportResult MCP. En cas
+// d'échec d'écriture, renvoie quand même les compteurs (warn-and-continue) :
+// les chemins restent remplis, l'état est dans state.json de toute façon.
 func writeReport(cfg *config.Config, st *state.State) ReportResult {
 	rep, _ := target.Build(cfg, st)
 	res := ReportResult{Target: cfg.Scope.Domain, Assets: toAssets(rep.Assets)}
@@ -265,8 +293,8 @@ func writeReport(cfg *config.Config, st *state.State) ReportResult {
 	return res
 }
 
-// moduleStatuses projects target's ReconReport into a list of ModuleStatus
-// (roadmap order, including not-yet-run modules as "pending").
+// moduleStatuses projette le ReconReport de target en liste de ModuleStatus
+// (ordre de la Roadmap, modules non lancés inclus en "pending").
 func moduleStatuses(cfg *config.Config, st *state.State) []ModuleStatus {
 	rep, _ := target.Build(cfg, st)
 	out := make([]ModuleStatus, 0, len(rep.Modules))

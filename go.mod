@@ -1,4 +1,4 @@
-module github.com/Qtlas/BugBounty-recon
+module reconmcp
 
 go 1.25.0
 

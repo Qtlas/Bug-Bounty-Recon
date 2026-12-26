@@ -1,8 +1,7 @@
-// Package merge implements merge_and_resolve. It is the convergence point
-// between the subdomain-enumeration branch (passive + activebrute) and the
-// infrastructure branch (infra): it merges every subs_*.txt + ptr_domains.txt
-// into one deduplicated all_subs.txt, consumed by alive (the central hub) and
-// by takeover.
+// Package merge implémente merge_and_resolve (Phase 5 partie 1), voir
+// RECON.md. Point de convergence entre la branche subdomain enum (M1+M2) et
+// la branche infra (M3) : fusionne tous les subs_*.txt + ptr_domains.txt en
+// un seul all_subs.txt dédupliqué, consommé par M5 (hub central) et par M13.
 package merge
 
 import (
@@ -13,22 +12,23 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/runner"
 )
 
 const Name = "merge_resolve"
 
-// sourceFiles lists, in display-preference order, the files the preceding
-// modules may have produced. A missing file (module not run, or run with no
-// result) is ignored without error: merge must work even with a subset of the
-// upstream modules already executed.
+// sourceFiles liste, par ordre de préférence d'affichage, les fichiers que
+// les modules précédents peuvent avoir produits. Un fichier absent (module
+// pas lancé, ou lancé sans résultat) est ignoré sans erreur : merge doit
+// fonctionner même avec un sous-ensemble de M1/M2/M3 déjà exécuté.
 var sourceFiles = []string{
-	"subs_passive.txt",        // passive
-	"subs_bruteforce.txt",     // activebrute
-	"subs_permuted_alive.txt", // activebrute
-	"ptr_domains.txt",         // infra
+	"subs_passive.txt",        // M1
+	"subs_bruteforce.txt",     // M2
+	"subs_permuted_alive.txt", // M2
+	"ptr_domains.txt",         // M3
+	"subs_tlsx.txt",           // M12 (SAN/CN des certs TLS)
 }
 
 type Module struct {
@@ -42,9 +42,9 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: waits for activebrute (which already depends on passive) and
-// infra, the two branches that converge here before alive.
-func (m *Module) DependsOn() []string { return []string{"activebrute", "infra"} }
+// DependsOn : attend M2 (qui dépend déjà de M1), M3, et M12 tlsx (source de
+// subs dérivée des IPs de M3), les branches qui convergent ici avant M5.
+func (m *Module) DependsOn() []string { return []string{"activebrute", "infra", "tlsx"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
 	found := make(map[string]struct{})
@@ -53,7 +53,7 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		path := filepath.Join(in.OutputDir, name)
 		lines, err := readLines(path)
 		if err != nil {
-			continue // file absent: source module not run, not an error
+			continue // fichier absent : module source pas lancé, pas une erreur
 		}
 		present = append(present, name)
 		for _, l := range lines {

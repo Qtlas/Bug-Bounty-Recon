@@ -1,7 +1,8 @@
-// Package activebrute implements active subdomain bruteforce: active DNS
-// bruteforce (puredns) plus permutations over the passive results (gotator),
-// with a fallback to HTTP fuzzing (ffuf) if the target answers with wildcard
-// DNS (which would make puredns bruteforce useless).
+// Package activebrute implémente M2 (active_subdomain_bruteforce), voir
+// RECON.md. Bruteforce DNS actif (puredns) + permutations sur les résultats
+// passifs de M1 (gotator), avec bascule sur du fuzzing HTTP (ffuf) si la
+// target répond en wildcard DNS (toute résolution positive rendrait puredns
+// inutilisable).
 package activebrute
 
 import (
@@ -20,10 +21,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Qtlas/BugBounty-recon/internal/config"
-	"github.com/Qtlas/BugBounty-recon/internal/modules"
-	"github.com/Qtlas/BugBounty-recon/internal/ratelimit"
-	"github.com/Qtlas/BugBounty-recon/internal/runner"
+	"reconmcp/internal/config"
+	"reconmcp/internal/modules"
+	"reconmcp/internal/ratelimit"
+	"reconmcp/internal/runner"
 )
 
 const Name = "activebrute"
@@ -41,8 +42,8 @@ func New(cfg *config.Config, r *runner.Runner) *Module {
 
 func (m *Module) Name() string { return Name }
 
-// DependsOn: gotator needs subs_passive.txt (output of passive) as its
-// permutation base, see Input.SubsFile.
+// DependsOn : gotator a besoin de subs_passive.txt (sortie de M1) comme base
+// de permutation, voir Input.SubsFile.
 func (m *Module) DependsOn() []string { return []string{"passive"} }
 
 func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, error) {
@@ -56,7 +57,7 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 		return modules.Output{}, fmt.Errorf("activebrute: resolvers is required")
 	}
 	if in.SubsFile == "" {
-		return modules.Output{}, fmt.Errorf("activebrute: subs file (passive output) is required")
+		return modules.Output{}, fmt.Errorf("activebrute: subs file (M1 output) is required")
 	}
 
 	if err := os.MkdirAll(in.OutputDir, 0o755); err != nil {
@@ -66,9 +67,10 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	bruteforcePath := filepath.Join(in.OutputDir, "subs_bruteforce.txt")
 	permutedAlivePath := filepath.Join(in.OutputDir, "subs_permuted_alive.txt")
 
-	// The two branches are independent: gotator consumes only subs_passive.txt
-	// (output of passive), not the bruteforce output below. Run in parallel,
-	// the module takes the slowest branch's time rather than their sum.
+	// Les deux branches sont indépendantes : gotator ne consomme que
+	// subs_passive.txt (sortie de M1), pas la sortie du bruteforce ci-dessous.
+	// Lancées en parallèle, le module prend le temps de la branche la plus
+	// lente au lieu de leur somme.
 	var wildcard bool
 	var permutedCount int
 	var g errgroup.Group
@@ -79,7 +81,7 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 			warn("wildcard detection failed, assuming no wildcard (continuing): %v", err)
 		}
 		if wildcard {
-			warn("wildcard DNS detected on %s, switching to ffuf HTTP fuzzing instead of puredns bruteforce", in.Domain)
+			warn("wildcard DNS detected on %s, bascule sur ffuf HTTP fuzzing au lieu de puredns bruteforce", in.Domain)
 			if err := m.bruteforceViaFfuf(ctx, in.Domain, bruteforcePath); err != nil {
 				warn("ffuf fallback bruteforce failed (continuing): %v", err)
 			}
@@ -115,17 +117,18 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	}, nil
 }
 
-// bruteforceViaPuredns runs the standard DNS bruteforce.
+// bruteforceViaPuredns lance le bruteforce DNS standard décrit dans RECON.md.
 func (m *Module) bruteforceViaPuredns(ctx context.Context, domain, outPath string) error {
 	args := []string{"bruteforce", m.cfg.Wordlists.DNS, domain, "-r", m.cfg.Resolvers, "-w", outPath}
+	args = append(args, ratelimit.ToolRateArgs("puredns", m.cfg.RPSFor(Name))...)
 	_, err := m.run.Run(ctx, "puredns", args, nil)
 	return err
 }
 
-// bruteforceViaFfuf is the fallback for a wildcard-DNS target: direct HTTP
-// fuzzing, insensitive to an always-positive DNS resolution. We stream the
-// output line by line to feed the blocking detector (consecutive 403/429)
-// during the run.
+// bruteforceViaFfuf est le fallback documenté pour une target en wildcard
+// DNS : fuzzing HTTP direct, insensible à une résolution DNS toujours
+// positive. On streame la sortie ligne par ligne pour alimenter le
+// détecteur de blocage (403/429 consécutifs) pendant le run.
 func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) error {
 	threads := m.cfg.ThreadsFor(Name)
 	url := fmt.Sprintf("https://FUZZ.%s", domain)
@@ -134,8 +137,9 @@ func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) 
 		"-w", m.cfg.Wordlists.DNS,
 		"-mc", "200,301,302,403",
 		"-t", fmt.Sprintf("%d", threads),
-		"-s", // silent: only result lines
+		"-s", // silent : n'affiche que les lignes de résultat
 	}
+	args = append(args, ratelimit.ToolRateArgs("ffuf", m.cfg.RPSFor(Name))...)
 
 	detector := ratelimit.NewDetector(
 		m.cfg.BlockingDetection.MaxConsecutive403,
@@ -165,14 +169,19 @@ func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) 
 			aborted = true
 			cancel()
 		case ratelimit.ActionPauseAndReduce:
-			warn("blocking detected on ffuf fallback, pausing %ds (rate not reducible mid-run)", m.cfg.BlockingDetection.PauseSeconds)
+			// Réduit le débit PARTAGÉ : l'appel ffuf en vol ne peut pas être
+			// re-bridé (son flag -rate est déjà fixé), mais la résolution
+			// puredns qui suit et tous les modules démarrés après hériteront du
+			// plafond abaissé (voir config.RPSFor / ReduceRPS).
+			m.cfg.ReduceRPS(m.cfg.BlockingDetection.ReduceFactor)
+			warn("blocking detected on ffuf fallback, reduced downstream rate (factor now %.2f) and pausing %ds", m.cfg.RPSFactor(), m.cfg.BlockingDetection.PauseSeconds)
 			time.Sleep(time.Duration(m.cfg.BlockingDetection.PauseSeconds) * time.Second)
 		case ratelimit.ActionAlertOnly:
 			warn("blocking detected on ffuf fallback (alert only, continuing)")
 		}
 	})
-	// An intentional abort via cancel() surfaces as a context error: not a
-	// real failure, keep the results already collected.
+	// Un abort volontaire via cancel() ressort comme une erreur de contexte :
+	// pas une vraie panne, on garde les résultats déjà collectés.
 	if err != nil && !aborted {
 		return err
 	}
@@ -185,13 +194,13 @@ func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) 
 	return writeLines(outPath, subs)
 }
 
-// permuteAndResolve runs gotator over the passive subdomains to generate
-// plausible variants (dev-, staging-, api-v2...), then resolves them with
-// puredns. Returns the number of alive permuted subdomains.
+// permuteAndResolve exécute gotator sur les sous-domaines passifs (M1) pour
+// générer des variantes plausibles (dev-, staging-, api-v2...), puis les
+// résout avec puredns. Retourne le nombre de sous-domaines permutés vivants.
 //
-// If wordlists.permutations is not set, we use -prefixes: gotator's built-in
-// prefix list (admin, dev, staging, api...), so we never depend on an
-// external file provided by hand.
+// Si wordlists.permutations n'est pas configuré, on utilise -prefixes : la
+// petite liste de préfixes intégrée à gotator (admin, dev, staging, api...),
+// pour ne jamais dépendre d'un fichier externe à fournir manuellement.
 func (m *Module) permuteAndResolve(ctx context.Context, subsFile, outputDir, permutedAlivePath string) (int, error) {
 	args := []string{
 		"-sub", subsFile,
@@ -231,6 +240,7 @@ func (m *Module) permuteAndResolve(ctx context.Context, subsFile, outputDir, per
 	}
 
 	resolveArgs := []string{"resolve", permutedPath, "-r", m.cfg.Resolvers, "-w", permutedAlivePath}
+	resolveArgs = append(resolveArgs, ratelimit.ToolRateArgs("puredns", m.cfg.RPSFor(Name))...)
 	if _, err := m.run.Run(ctx, "puredns", resolveArgs, nil); err != nil {
 		return 0, fmt.Errorf("puredns resolve: %w", err)
 	}
@@ -238,9 +248,10 @@ func (m *Module) permuteAndResolve(ctx context.Context, subsFile, outputDir, per
 	return len(readLines(permutedAlivePath)), nil
 }
 
-// detectWildcard queries two improbable random labels under domain: if both
-// resolve, the target answers positively to any subdomain (wildcard DNS),
-// which invalidates puredns bruteforce.
+// detectWildcard interroge deux labels aléatoires improbables sous domain :
+// si les deux résolvent, la target répond positivement à n'importe quel
+// sous-domaine (wildcard DNS), ce qui invalide puredns bruteforce (voir
+// RECON.md, fallback M2).
 func detectWildcard(ctx context.Context, domain string) (bool, error) {
 	for i := 0; i < 2; i++ {
 		label, err := randomLabel(randomLabelLen)
