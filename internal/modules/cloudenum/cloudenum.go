@@ -79,9 +79,13 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 // runCloudEnum lance cloud_enum pour les mots-clés donnés (option -k répétée),
 // log dans cloud_enum.txt, et renvoie les lignes signalant une ressource
 // trouvée (préfixe `[+]`, la convention de cloud_enum pour un hit).
+//
+// -qs (quickscan) désactive déjà le brute-force de mutations et borne le scan ;
+// on ne passe PAS `--disable-brute` qui n'existe pas dans cloud_enum (il ferait
+// échouer l'outil avec "unrecognized arguments").
 func (m *Module) runCloudEnum(ctx context.Context, kws []string, outputDir string) []string {
 	logPath := filepath.Join(outputDir, "cloud_enum.txt")
-	args := []string{"-l", logPath, "--disable-brute", "-qs"}
+	args := []string{"-l", logPath, "-qs"}
 	for _, k := range kws {
 		args = append(args, "-k", k)
 	}
@@ -98,9 +102,10 @@ func (m *Module) runCloudEnum(ctx context.Context, kws []string, outputDir strin
 }
 
 // runS3Scanner teste les noms de buckets candidats via s3scanner. On écrit les
-// candidats dans un fichier et on lance `s3scanner scan -f <file>` (les
-// versions récentes), en gardant les lignes qui signalent un bucket existant
-// (exists/open), format best-effort — jamais confronté au --help ici.
+// candidats dans un fichier et on lance `s3scanner -bucket-file <file>` : la CLI
+// de s3scanner n'a PAS de sous-commande `scan` et exige exactement un parmi
+// -bucket / -bucket-file / -mq (sinon "exactly one of: ... required"). On garde
+// les lignes signalant un bucket existant (exists/open), best-effort.
 func (m *Module) runS3Scanner(ctx context.Context, candidates []string, outputDir string) []string {
 	if len(candidates) == 0 {
 		return nil
@@ -110,7 +115,7 @@ func (m *Module) runS3Scanner(ctx context.Context, candidates []string, outputDi
 		warn("writing bucket candidates (continuing): %v", err)
 		return nil
 	}
-	result, err := m.run.Run(ctx, "s3scanner", []string{"scan", "-f", listPath}, nil)
+	result, err := m.run.Run(ctx, "s3scanner", []string{"-bucket-file", listPath, "-threads", "8"}, nil)
 	if err != nil {
 		warn("s3scanner failed (continuing): %v", err)
 		if result == nil {

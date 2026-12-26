@@ -103,6 +103,8 @@ install_cloud_enum() {
 	if [ -d "$opt/.git" ] || git clone --depth 1 https://github.com/initstring/cloud_enum "$opt" >/dev/null 2>&1; then
 		if [ -f "$opt/requirements.txt" ] && have pip3; then
 			pip3 install --user -r "$opt/requirements.txt" >/dev/null 2>&1 || info "cloud_enum: pip requirements failed, run by hand in $opt"
+		elif [ -f "$opt/pyproject.toml" ] && have pip3; then
+			pip3 install --user "$opt" >/dev/null 2>&1 || info "cloud_enum: pip install (pyproject) failed, run by hand in $opt"
 		fi
 		if [ -f "$opt/cloud_enum.py" ]; then
 			chmod +x "$opt/cloud_enum.py" 2>/dev/null; mkdir -p "$bin"

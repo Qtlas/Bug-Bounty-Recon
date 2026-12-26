@@ -32,7 +32,7 @@ func TestPtrTooLarge(t *testing.T) {
 		cidr string
 		want bool
 	}{
-		{"203.0.113.0/24", false}, // 256 IP, OK
+		{"203.0.113.0/24", false},  // 256 IP, OK
 		{"198.51.100.0/22", false}, // 1024 IP, OK
 		{"192.0.0.0/16", false},    // 65536 IP, pile la limite, OK
 		{"10.0.0.0/15", true},      // 131072 IP, trop large
@@ -57,5 +57,41 @@ func TestGoMajorMinor(t *testing.T) {
 	// Doit être strictement major.minor (deux segments), pas le patch.
 	if regexp.MustCompile(`^go\d+\.\d+$`).MatchString(got) == false {
 		t.Errorf("goMajorMinor() = %q, want exactly goMAJOR.MINOR (got runtime %q)", got, runtime.Version())
+	}
+}
+
+func TestIsCDNCIDR(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"104.16.0.0/14", true},   // Cloudflare (le cas zerobounce)
+		{"104.20.0.0/18", true},   // Cloudflare
+		{"172.64.0.0/13", true},   // Cloudflare
+		{"104.16.1.2", true},      // IP nue dans Cloudflare
+		{"8.8.8.0/24", false},     // Google DNS, pas CDN listé
+		{"203.0.113.0/24", false}, // doc range, non CDN
+		{"203.0.113.5", false},    // IP nue non CDN
+		{"pas-un-cidr", false},    // entrée invalide
+	}
+	for _, c := range cases {
+		if got := isCDNCIDR(c.in); got != c.want {
+			t.Errorf("isCDNCIDR(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPartitionCDN(t *testing.T) {
+	own, cdn := partitionCDN([]string{"104.16.0.0/14", "8.8.8.0/24", "104.20.0.0/18", "203.0.113.0/24"})
+	if len(cdn) != 2 {
+		t.Errorf("cdn = %v, want 2 entries", cdn)
+	}
+	if len(own) != 2 {
+		t.Errorf("own = %v, want 2 entries", own)
+	}
+	for _, c := range own {
+		if isCDNCIDR(c) {
+			t.Errorf("own contient un CIDR CDN: %q", c)
+		}
 	}
 }

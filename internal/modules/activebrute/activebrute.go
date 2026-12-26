@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -30,6 +31,17 @@ import (
 const Name = "activebrute"
 
 const randomLabelLen = 20
+
+// Fallback wildcard (ffuf HTTP) : la wordlist DNS peut faire 100k entrées, mais
+// les envoyer en requêtes HTTP = 100k requêtes vers la cible (>20 min, très
+// bruyant, bloquant pour tout l'aval). On borne le fallback aux maxFfufWords
+// premières entrées et on lui donne un timeout dédié (indépendant du budget
+// global de 30 min).
+const (
+	maxFfufWords    = 2000
+	ffufTimeout     = 6 * time.Minute
+	ffufWordlistTmp = "ffuf_wordlist.txt"
+)
 
 type Module struct {
 	cfg *config.Config
@@ -129,13 +141,71 @@ func (m *Module) bruteforceViaPuredns(ctx context.Context, domain, outPath strin
 // DNS : fuzzing HTTP direct, insensible à une résolution DNS toujours
 // positive. On streame la sortie ligne par ligne pour alimenter le
 // détecteur de blocage (403/429 consécutifs) pendant le run.
+// cappedWordlist écrit dans dir un sous-ensemble (au plus maxFfufWords lignes
+// non vides, commentaires exclus) de la wordlist DNS, et renvoie son chemin + le
+// nombre total de lignes de la source (pour journaliser le bridage). Évite de
+// fuzzer 100k entrées en HTTP sur la cible.
+func (m *Module) cappedWordlist(dir string) (string, int, error) {
+	src, err := os.Open(m.cfg.Wordlists.DNS)
+	if err != nil {
+		return "", 0, fmt.Errorf("open dns wordlist: %w", err)
+	}
+	defer src.Close()
+
+	path := filepath.Join(dir, ffufWordlistTmp)
+	dst, err := os.Create(path)
+	if err != nil {
+		return "", 0, fmt.Errorf("create ffuf wordlist: %w", err)
+	}
+	defer dst.Close()
+
+	w := bufio.NewWriter(dst)
+	total, written := 0, 0
+	sc := bufio.NewScanner(src)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		total++
+		if written < maxFfufWords {
+			if _, err := w.WriteString(line + "\n"); err != nil {
+				return "", 0, err
+			}
+			written++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", 0, err
+	}
+	if err := w.Flush(); err != nil {
+		return "", 0, err
+	}
+	return path, total, nil
+}
+
 func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) error {
 	threads := m.cfg.ThreadsFor(Name)
 	url := fmt.Sprintf("https://FUZZ.%s", domain)
+
+	// Borne la wordlist : on ne fuzze PAS 100k entrées en HTTP sur la cible.
+	wordlist, nWords, err := m.cappedWordlist(filepath.Dir(outPath))
+	if err != nil {
+		return err
+	}
+	defer os.Remove(wordlist)
+	if nWords >= maxFfufWords {
+		warn("ffuf fallback: wordlist bridée à %d entrées (sur %d) pour éviter un fuzz HTTP massif", maxFfufWords, nWords)
+	}
+
 	args := []string{
 		"-u", url,
-		"-w", m.cfg.Wordlists.DNS,
-		"-mc", "200,301,302,403",
+		"-w", wordlist,
+		// Pas de 403 : sur un domaine wildcard derrière un CDN, tout
+		// FUZZ.domaine inexistant renvoie 403 → 403 = bruit wildcard, pas un
+		// vrai host. On ne garde que 200/301/302 (contenu réel).
+		"-mc", "200,301,302",
 		"-t", fmt.Sprintf("%d", threads),
 		"-s", // silent : n'affiche que les lignes de résultat
 	}
@@ -148,12 +218,12 @@ func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) 
 	)
 	lineRe := regexp.MustCompile(`^(\S+)\s+\[Status:\s*(\d+)`)
 
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithTimeout(ctx, ffufTimeout)
 	defer cancel()
 
 	var aborted bool
 	found := make(map[string]struct{})
-	_, err := m.run.Run(runCtx, "ffuf", args, func(line string) {
+	_, err = m.run.Run(runCtx, "ffuf", args, func(line string) {
 		match := lineRe.FindStringSubmatch(strings.TrimSpace(line))
 		if match == nil {
 			return
@@ -180,9 +250,17 @@ func (m *Module) bruteforceViaFfuf(ctx context.Context, domain, outPath string) 
 			warn("blocking detected on ffuf fallback (alert only, continuing)")
 		}
 	})
-	// Un abort volontaire via cancel() ressort comme une erreur de contexte :
-	// pas une vraie panne, on garde les résultats déjà collectés.
-	if err != nil && !aborted {
+	// Trois sorties "non-panne" qui conservent les résultats déjà collectés :
+	//  - abort volontaire sur blocage (cancel()),
+	//  - deadline ffufTimeout atteinte (fallback borné par conception),
+	// vs une annulation du ctx parent (quit/dépendance) qu'on propage, et une
+	// vraie erreur ffuf qu'on remonte.
+	switch {
+	case aborted:
+		// résultats partiels conservés
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
+		warn("ffuf fallback: timeout dédié de %s atteint (wildcard+CDN lent), résultats partiels conservés", ffufTimeout)
+	case err != nil:
 		return err
 	}
 

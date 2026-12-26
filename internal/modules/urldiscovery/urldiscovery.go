@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -56,7 +57,7 @@ func (m *Module) Run(ctx context.Context, in modules.Input) (modules.Output, err
 	// (waybackurls/gau/katana) se recoupent largement avec elle et ajoutent du
 	// bruit + des 429 pour peu de gain → derrière modules.extra_url_sources.
 	sources := []source{
-		{"waymore", "urls_waymore.txt", func() []string { return m.runWaymore(ctx, aliveSubsPath, in.OutputDir) }},
+		{"waymore", "urls_waymore.txt", func() []string { return m.runWaymore(ctx, in.Domain, in.OutputDir) }},
 	}
 	if m.cfg.Modules.ExtraURLSources {
 		sources = append(sources,
@@ -153,13 +154,26 @@ func (m *Module) runToolLines(ctx context.Context, bin string, args []string, st
 	return splitNonEmpty(result.Stdout)
 }
 
-// runWaymore écrit son résultat via -oU (RECON.md), pas sur stdout.
-func (m *Module) runWaymore(ctx context.Context, aliveSubsPath, outputDir string) []string {
-	outPath := filepath.Join(outputDir, "urls_waymore.txt")
-	args := []string{"-i", aliveSubsPath, "-mode", "U", "-l", "1000", "-from", "2021", "-oU", outPath}
-	if _, err := m.run.Run(ctx, "waymore", args, nil); err != nil {
-		warn("waymore failed (continuing): %v", err)
+// defaultWaymoreTimeout borne waymore indépendamment du budget global (30 min) :
+// commoncrawl/otx peuvent traîner et bloquer tout M7.
+const defaultWaymoreTimeout = 8 * time.Minute
+
+// runWaymore interroge les archives (wayback/commoncrawl/otx/urlscan) pour le
+// domaine APEX et écrit via -oU (RECON.md), pas sur stdout. waymore inclut les
+// sous-domaines par défaut (sans -n), donc une seule passe sur l'apex couvre
+// *.domain. On NE lui passe PLUS la liste des N hôtes vivants : il requêtait
+// alors chaque hôte contre chaque archive lente (×N), d'où des runs >15 min
+// observés. Timeout dédié pour ne pas manger le budget global.
+func (m *Module) runWaymore(ctx context.Context, domain, outputDir string) []string {
+	if strings.TrimSpace(domain) == "" {
 		return nil
+	}
+	outPath := filepath.Join(outputDir, "urls_waymore.txt")
+	wctx, cancel := context.WithTimeout(ctx, defaultWaymoreTimeout)
+	defer cancel()
+	args := []string{"-i", domain, "-mode", "U", "-l", "1000", "-from", "2021", "-oU", outPath}
+	if _, err := m.run.Run(wctx, "waymore", args, nil); err != nil {
+		warn("waymore failed or timed out (continuing): %v", err)
 	}
 	return readLines(outPath)
 }
